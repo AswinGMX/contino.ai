@@ -18,6 +18,7 @@ import json
 import logging
 import threading
 import time
+from contextvars import ContextVar, Token
 from dataclasses import dataclass
 from typing import Any, Callable, TypeVar
 
@@ -34,6 +35,23 @@ from .budget import BudgetExceeded, BudgetGuard, UsageCounts, compute_cost
 
 logger = logging.getLogger(__name__)
 T = TypeVar("T", bound=BaseModel)
+
+# Money spent by model calls in the current job (set per job by the queue). Agents read it to keep
+# a running cost per picture without re-reading the usage log.
+_JOB_COST: ContextVar[list[float] | None] = ContextVar("job_cost", default=None)
+
+
+def start_cost_meter() -> Token:
+    return _JOB_COST.set([])
+
+
+def stop_cost_meter(token: Token) -> None:
+    _JOB_COST.reset(token)
+
+
+def job_cost() -> float:
+    m = _JOB_COST.get()
+    return round(sum(m), 6) if m else 0.0
 
 RETRYABLE = (
     openai.APIConnectionError,
@@ -196,6 +214,9 @@ class LLM:
             error=error[:1000], job_id=ctx.job_id,
         )
         self.s.update(ctx.project_id, "usage", rec.id, lambda _c: rec.dump())
+        meter = _JOB_COST.get()
+        if meter is not None:
+            meter.append(cost)
         log(logger, logging.INFO, "llm call", step=ctx.step, shot=ctx.shot_id, model=model, ok=ok,
             attempt=attempt, cost_usd=cost, in_tokens=c.input_total, out_tokens=c.output_total,
             seconds=round(seconds, 2))

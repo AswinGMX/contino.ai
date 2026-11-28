@@ -2,6 +2,7 @@ import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { useEffect, useState } from "react";
 import { Link } from "react-router-dom";
 import { api, isBusy, PanelRow, Quality, SceneBoard, StoryboardView } from "../api";
+import { AgentBadge, AgentPanel } from "../components/agent";
 import { Icon } from "../components/icons";
 import { GoalBar, IssueList, ScoreHistory, ScoreRing } from "../components/check";
 import { ActionButton, CommentAction, Empty, Loading, money, NextBar, OkDot, Pill, Portal, Tabs, Thumb, useToast } from "../components/ui";
@@ -38,7 +39,7 @@ export default function StoryboardPage({ pid }: { pid: string }) {
   const qc = useQueryClient();
   const q = useQuery({
     queryKey: ["storyboard", pid], queryFn: () => api.storyboard(pid),
-    refetchInterval: (s) => (s.state.data?.scenes.some((sc) => sc.panels.some((p) => isBusy(p.status))) ? 2000 : false),
+    refetchInterval: (s) => (s.state.data?.scenes.some((sc) => sc.panels.some((p) => isBusy(p.status) || p.agent?.state === "running")) ? 2000 : false),
   });
   const plan = useQuery({ queryKey: ["plan", pid], queryFn: () => api.plan(pid), staleTime: 30_000 });
   const names: Record<string, string> = Object.fromEntries((plan.data?.plan.characters ?? []).map((c) => [c.id, c.name]));
@@ -56,7 +57,8 @@ export default function StoryboardPage({ pid }: { pid: string }) {
   const scenes = q.data.scenes;
   const scene = scenes.find((s) => s.id === sceneId) ?? scenes[0];
   const idx = scenes.indexOf(scene);
-  const refresh = () => ["storyboard", "overview", "finals"].forEach((k) => qc.invalidateQueries({ queryKey: [k, pid] }));
+  // Resolves once the screen has the new data, so buttons stay busy until the change is visible (no second click).
+  const refresh = () => Promise.all(["storyboard", "overview", "finals"].map((k) => qc.invalidateQueries({ queryKey: [k, pid] })));
 
   return (
     <SceneView key={scene.id} pid={pid} scene={scene} index={idx + 1} view={q.data} onChange={refresh} names={names} places={places} charImg={charImg} placeImg={placeImg}
@@ -69,7 +71,7 @@ export default function StoryboardPage({ pid }: { pid: string }) {
 }
 
 function SceneView({ pid, scene, index, view, onChange, names, places, charImg, placeImg, next, onScene, tabs }: {
-  pid: string; scene: SceneBoard; index: number; view: StoryboardView; onChange: () => void;
+  pid: string; scene: SceneBoard; index: number; view: StoryboardView; onChange: () => Promise<unknown>;
   names: Record<string, string>; places: Record<string, string>; charImg: Record<string, string | null>;
   placeImg: Record<string, string | null>; next?: SceneBoard; onScene: (id: string) => void; tabs: React.ReactNode;
 }) {
@@ -77,6 +79,9 @@ function SceneView({ pid, scene, index, view, onChange, names, places, charImg, 
   const [quality, setQuality] = useState<Quality>(view.draft_quality);
   const [sel, setSelRaw] = useState<string | null>(null);
   const [viewVer, setViewVer] = useState<number | null>(null);
+  const [size, setSize] = useViewerSize();
+  const [modeRaw, setMode] = useState<"shot" | "board">("shot");
+  const mode = modeRaw === "board" && scene.board.url ? "board" : "shot";
   const setSel = (id: string | null) => { setSelRaw(id); setViewVer(null); };
   const panels = scene.panels;
   const hasAny = panels.some((p) => p.version);
@@ -90,6 +95,17 @@ function SceneView({ pid, scene, index, view, onChange, names, places, charImg, 
   // previous / next shot (only shots that have been drawn)
   const drawn = panels.filter((x) => x.version);
   const pos = current ? drawn.findIndex((x) => x.shot.id === current.shot.id) : -1;
+  /** After approving: the next shot (in story order, then wrapping) still waiting for a decision. */
+  const nextToDecide = (fromId: string) => {
+    const i = panels.findIndex((x) => x.shot.id === fromId);
+    const order = [...panels.slice(i + 1), ...panels.slice(0, Math.max(0, i))];
+    return order.find((x) => x.status === "needs_approval")?.shot.id ?? null;
+  };
+  const approved = async (shotId: string) => {
+    const nxt = nextToDecide(shotId);
+    await onChange();
+    if (nxt) setSel(nxt);
+  };
   const go = (d: number) => {
     const next = drawn[pos + d];
     if (next) setSel(next.shot.id);
@@ -123,14 +139,14 @@ function SceneView({ pid, scene, index, view, onChange, names, places, charImg, 
     bar = (
       <NextBar step={3} icon="sparkles" progress={hasAny ? progress : undefined}
         title={hasAny ? `Redraw ${todo.length} shot${todo.length > 1 ? "s" : ""} in ${title}` : `Sketch the ${panels.length} shots in ${title}`}
-        text={`Quick, low-cost sketches using your approved characters and places. The AI then checks each one against the plan.${view.typical_fix_cost_usd ? ` About ${money(view.typical_fix_cost_usd)} per shot.` : ""}`}>
+        text={`Quick, low-cost sketches using your approved characters and places. The Review Agent checks each one against the plan, and the Image Agent fixes problems by itself until the shot passes.${view.typical_fix_cost_usd ? ` About ${money(view.typical_fix_cost_usd)} per shot per round.` : ""}`}>
         <label className="field inline">Quality
           <select value={quality} onChange={(e) => setQuality(e.target.value as Quality)}>
             <option value="low">Sketch (cheapest)</option><option value="medium">Medium</option><option value="high">High</option>
           </select>
         </label>
         <ActionButton kind="primary" icon="sparkles" onClick={async () => {
-          const r = await api.generateScene(pid, scene.id, quality); toast.info(`Sketching ${r.queued.length} shot(s)`); onChange();
+          const r = await api.generateScene(pid, scene.id, quality); toast.info(`Sketching ${r.queued.length} shot(s)`); await onChange();
         }}>{hasAny ? "Redraw" : "Sketch scene"}</ActionButton>
       </NextBar>
     );
@@ -156,7 +172,7 @@ function SceneView({ pid, scene, index, view, onChange, names, places, charImg, 
       <NextBar step={3} icon="check" progress={progress} title={`Every shot looks good. Approve ${title}`}
         text="Have a quick look at each shot below. Approving locks this scene so its final images can be made.">
         {boardBtn}
-        <ActionButton kind="success" icon="check" onClick={async () => { await api.approveBoard(pid, scene.id, []); toast.ok(`Scene ${index} approved`); onChange(); }}>Approve scene</ActionButton>
+        <ActionButton kind="success" icon="check" onClick={async () => { await api.approveBoard(pid, scene.id, []); toast.ok(`Scene ${index} approved`); await onChange(); }}>Approve scene</ActionButton>
       </NextBar>
     );
   } else {
@@ -167,33 +183,65 @@ function SceneView({ pid, scene, index, view, onChange, names, places, charImg, 
     <>
       {boardOpen && (
         <BoardModal title={title} scene={scene} names={names} places={places} onClose={() => setBoardOpen(false)}
-          onPick={(id) => { setBoardOpen(false); setSel(id); window.scrollTo({ top: 0, behavior: "smooth" }); }} />
+          onPick={(id) => { setBoardOpen(false); setSel(id); setMode("shot"); window.scrollTo({ top: 0, behavior: "smooth" }); }} />
       )}
       {bar}
-      <div className="row">{tabs}<span className="hstack" style={{ gap: 8 }}><span className="faint small">{title}</span>{boardBtn && scene.board.status !== "approved" && scene.board.status !== "needs_approval" ? boardBtn : null}</span></div>
+      <div className="row">{tabs}<span className="hstack" style={{ gap: 8 }}>
+        {hasAny && (
+          <span className="seg" role="tablist" aria-label="Show">
+            <button role="tab" aria-selected={mode === "shot"} className={mode === "shot" ? "on" : ""} onClick={() => setMode("shot")}>
+              <Icon name="image" size={13} />Shots</button>
+            <button role="tab" aria-selected={mode === "board"} className={mode === "board" ? "on" : ""} disabled={!scene.board.url}
+              title={scene.board.url ? "All shots of the scene on one board" : "The board appears once shots are drawn"}
+              onClick={() => setMode("board")}><Icon name="film" size={13} />Board</button>
+          </span>
+        )}
+        {hasAny && <SizePicker value={size} onChange={setSize} />}
+        <span className="faint small">{title}</span>{boardBtn && scene.board.status !== "approved" && scene.board.status !== "needs_approval" ? boardBtn : null}</span></div>
 
       {hasAny && (
         <div className="filmstrip" role="list" aria-label={`Shots in ${title}`}>
           {panels.map((p, i) => (
             <button key={p.shot.id} role="listitem" className={`film${current?.shot.id === p.shot.id ? " sel" : ""}`} aria-current={current?.shot.id === p.shot.id}
-              onClick={() => setSel(p.shot.id)}>
+              onClick={() => { setSel(p.shot.id); setMode("shot"); }}>
               <div className="frame">
                 {p.url ? <img src={p.url} alt="" style={{ opacity: isBusy(p.status) ? 0.5 : 1 }} />
                   : <div className="thumb-empty">{isBusy(p.status) ? <span className="spinner" /> : <Icon name="image" size={16} />}</div>}
               </div>
               <span className="film-label">
                 <span>Shot {i + 1}{review(p) && <span className={`hist-chip hist-${review(p)!.overall >= 90 ? "ok" : review(p)!.overall >= 75 ? "warn" : "err"}`} style={{ marginLeft: 6 }}>{Math.round(review(p)!.overall)}</span>}</span>
-                {shotPill(p)}
+                {p.agent?.state === "running" ? <AgentBadge agent={p.agent} /> : shotPill(p)}
               </span>
             </button>
           ))}
         </div>
       )}
 
-      {current && current.version ? (
+      {mode === "board" && scene.board.url ? (
+        <section className="board-inline" aria-label={`${title} storyboard`}>
+          <div className="board-inline-head">
+            <span className="vstack" style={{ gap: 0 }}>
+              <b>{title} · storyboard</b>
+              <span className="faint small">
+                {panels.length} shots with captions{scene.board.status === "approved" ? " · approved" : scene.board.status === "needs_approval" ? " · ready to approve" : " · updates as shots change"}
+              </span>
+            </span>
+            <span className="hstack" style={{ gap: 6 }}>
+              <button className="btn btn-sm btn-text" onClick={() => setBoardOpen(true)}><Icon name="eye" size={14} />Full screen</button>
+              <a className="btn btn-sm btn-text" href={scene.board.url} download={`${scene.id}_storyboard.png`}><Icon name="download" size={14} />Download</a>
+              {scene.board.status === "needs_approval" && (
+                <ActionButton kind="success" size="sm" icon="check" onClick={async () => { await api.approveBoard(pid, scene.id, []); toast.ok(`Scene ${index} approved`); await onChange(); }}>Approve scene</ActionButton>
+              )}
+            </span>
+          </div>
+          <button className={`board-inline-img board-${size}`} onClick={() => setBoardOpen(true)} title="Open full screen">
+            <img src={scene.board.url} alt={`${title} storyboard: all shots with captions`} />
+          </button>
+        </section>
+      ) : current && current.version ? (
         <div className="split">
           <div className="stack" style={{ gap: 10 }}>
-            <div className="viewer">
+            <div className={`viewer viewer-${size}`}>
               <Thumb src={previewing ? previewing.url : current.url}
                 alt={`Shot ${panels.indexOf(current) + 1}${previewing ? `, version ${previewing.version}` : ""}: ${current.shot.action}`}
                 status={previewing ? undefined : current.status} />
@@ -232,9 +280,14 @@ function SceneView({ pid, scene, index, view, onChange, names, places, charImg, 
               {current.shot.dialogue && <span className="dialogue">“{current.shot.dialogue}”</span>}
             </div>
           </div>
-          {previewing
-            ? <VersionCard pid={pid} p={current} h={previewing} onView={setViewVer} onChange={() => { setViewVer(null); onChange(); }} />
-            : <ReviewCard pid={pid} p={current} cost={view.typical_fix_cost_usd} view={view} onChange={onChange} onView={setViewVer} />}
+          <div className="review-col">
+            {!previewing && <AgentPanel agent={current.agent}
+              onStop={async () => { await api.stopPanelAgent(pid, current.shot.id); toast.info("Agents stopped. The step in progress will finish."); await onChange(); }} />}
+            {previewing
+              ? <VersionCard pid={pid} p={current} h={previewing} onView={setViewVer} onChange={async () => { setViewVer(null); await onChange(); }} />
+              : <ReviewCard pid={pid} p={current} cost={view.typical_fix_cost_usd} view={view} onChange={onChange} onView={setViewVer}
+                  onApproved={() => approved(current.shot.id)} />}
+          </div>
         </div>
       ) : !hasAny && !scene.locked_reason ? (
         <section className="stack">
@@ -267,8 +320,9 @@ function SceneView({ pid, scene, index, view, onChange, names, places, charImg, 
   );
 }
 
-function ReviewCard({ pid, p, cost, view, onChange, onView }: {
-  pid: string; p: PanelRow; cost: number | null; view: StoryboardView; onChange: () => void; onView: (v: number | null) => void;
+function ReviewCard({ pid, p, cost, view, onChange, onView, onApproved }: {
+  pid: string; p: PanelRow; cost: number | null; view: StoryboardView; onChange: () => Promise<unknown>; onView: (v: number | null) => void;
+  onApproved: () => Promise<void>;
 }) {
   const toast = useToast();
   const [scores, setScores] = useState(false);
@@ -293,7 +347,7 @@ function ReviewCard({ pid, p, cost, view, onChange, onView }: {
   const noise = !!best && !!r && best.version !== p.version && Math.abs(best.overall - r.overall) <= 2;
   // three or more versions after the best one, none of them better: stop spending
   const stuck = !!best && p.history.filter((h) => h.version > best.version).length >= 2;
-  const fix = async (comment: string, msg = "Redrawing this shot") => { await api.fixPanel(pid, p.shot.id, comment); toast.info(msg); onChange(); };
+  const fix = async (comment: string, msg = "Redrawing this shot") => { await api.fixPanel(pid, p.shot.id, comment); toast.info(msg); await onChange(); };
   const canFix = !busy && !!p.version && p.status !== "failed";
   const headline = !r ? (busy ? (p.status === "in_review" ? "AI is checking…" : "Drawing this shot…") : "Not checked yet")
     : r.overall >= 100 ? "Flawless" : r.verdict === "fail" ? "Needs a fix" : issues.length || bad.length ? "Good, can be better" : "Looks great";
@@ -301,7 +355,7 @@ function ReviewCard({ pid, p, cost, view, onChange, onView }: {
   const improve = async () => {
     const res = await api.improvePanel(pid, p.shot.id);
     toast.info(`Fixing ${res.fixing.length} problem${res.fixing.length === 1 ? "" : "s"} on v${res.base_version}`);
-    onChange();
+    await onChange();
   };
 
   return (
@@ -357,7 +411,7 @@ function ReviewCard({ pid, p, cost, view, onChange, onView }: {
         <div className="check-box">
           <span className="small"><b>v{best.version} scored {Math.round(best.overall)}</b>, the best so far. Later redraws scored lower.</span>
           <ActionButton kind="soft" size="sm" icon="refresh"
-            onClick={async () => { await api.restorePanel(pid, p.shot.id, best.version); toast.ok(`Back to version ${best.version}`); onChange(); }}>
+            onClick={async () => { await api.restorePanel(pid, p.shot.id, best.version); toast.ok(`Back to version ${best.version}`); await onChange(); }}>
             Use v{best.version} · free
           </ActionButton>
         </div>
@@ -367,7 +421,7 @@ function ReviewCard({ pid, p, cost, view, onChange, onView }: {
       {/* main actions: approve first when it already passes */}
       {p.status === "needs_approval" && r?.verdict === "pass" && (
         <ActionButton kind="success" block icon="check"
-          onClick={async () => { await api.acceptPanel(pid, p.shot.id); toast.ok("Shot approved"); onChange(); }}>Approve this shot</ActionButton>
+          onClick={async () => { await api.acceptPanel(pid, p.shot.id); toast.ok("Shot approved"); await onApproved(); }}>Approve this shot</ActionButton>
       )}
       {r && canFix && targets.length > 0 && r.overall < 100 && !(smallOnly && r.verdict === "pass") && (
         <>
@@ -389,7 +443,7 @@ function ReviewCard({ pid, p, cost, view, onChange, onView }: {
       {noise && <span className="faint small">A 1–2 point difference between versions is normal variation in the AI check.</span>}
       {p.status === "needs_approval" && r?.verdict !== "pass" && (
         <ActionButton kind="secondary" block icon="check"
-          onClick={async () => { await api.acceptPanel(pid, p.shot.id); toast.ok("Shot approved"); onChange(); }}>Approve anyway</ActionButton>
+          onClick={async () => { await api.acceptPanel(pid, p.shot.id); toast.ok("Shot approved"); await onApproved(); }}>Approve anyway</ActionButton>
       )}
       {p.status === "approved" && <Pill cls="p-ok" icon="check">You approved this shot</Pill>}
       {p.status === "failed" && p.version && !r && (
@@ -402,7 +456,7 @@ function ReviewCard({ pid, p, cost, view, onChange, onView }: {
       {oldCheck && !busy && (
         <div className="check-box small">
           <span>This shot was checked before the stricter check (anatomy, hands, duplicated props) was added.</span>
-          <ActionButton kind="soft" size="sm" icon="eye" onClick={async () => { await api.reviewPanel(pid, p.shot.id); toast.info("Re-checking this shot"); onChange(); }}>Re-check with the strict AI check</ActionButton>
+          <ActionButton kind="soft" size="sm" icon="eye" onClick={async () => { await api.reviewPanel(pid, p.shot.id); toast.info("Re-checking this shot"); await onChange(); }}>Re-check with the strict AI check</ActionButton>
         </div>
       )}
       <div className="link-row">
@@ -415,7 +469,7 @@ function ReviewCard({ pid, p, cost, view, onChange, onView }: {
 }
 
 function VersionCard({ pid, p, h, onView, onChange }: {
-  pid: string; p: PanelRow; h: PanelRow["history"][number]; onView: (v: number | null) => void; onChange: () => void;
+  pid: string; p: PanelRow; h: PanelRow["history"][number]; onView: (v: number | null) => void; onChange: () => Promise<unknown>;
 }) {
   const toast = useToast();
   const r = h.review;
@@ -440,7 +494,7 @@ function VersionCard({ pid, p, h, onView, onChange }: {
           : <span className="small" style={{ color: "var(--ok-ink)" }}>No problems found in this version.</span>}
       </div>
       <ActionButton kind={delta && h.overall > delta.overall ? "primary" : "secondary"} block icon="refresh" disabled={busy}
-        onClick={async () => { await api.restorePanel(pid, p.shot.id, h.version); toast.ok(`Version ${h.version} is now current`); onChange(); }}>
+        onClick={async () => { await api.restorePanel(pid, p.shot.id, h.version); toast.ok(`Version ${h.version} is now current`); await onChange(); }}>
         Use version {h.version} · free
       </ActionButton>
       <button className="btn btn-block" onClick={() => onView(null)}>Back to current (v{p.version})</button>
@@ -526,5 +580,34 @@ function BoardModal({ title, scene, names, places, onClose, onPick }: {
         </div>
       </div>
     </Portal>
+  );
+}
+
+
+// ------------------------------------------------------------------ viewer size (remembered per browser)
+type ViewerSize = "s" | "fit" | "l";
+const SIZE_KEY = "contino.viewerSize";
+
+function useViewerSize(): [ViewerSize, (s: ViewerSize) => void] {
+  const [size, setSizeState] = useState<ViewerSize>(() => {
+    try { const v = localStorage.getItem(SIZE_KEY); return v === "s" || v === "l" ? v : "fit"; } catch { return "fit"; }
+  });
+  const setSize = (s: ViewerSize) => { setSizeState(s); try { localStorage.setItem(SIZE_KEY, s); } catch { /* private mode */ } };
+  return [size, setSize];
+}
+
+function SizePicker({ value, onChange }: { value: ViewerSize; onChange: (s: ViewerSize) => void }) {
+  const items: { v: ViewerSize; label: string; title: string }[] = [
+    { v: "s", label: "S", title: "Small picture" },
+    { v: "fit", label: "Fit", title: "Fit the picture to the screen" },
+    { v: "l", label: "L", title: "Large: full width" },
+  ];
+  return (
+    <span className="seg" role="radiogroup" aria-label="Picture size">
+      {items.map((i) => (
+        <button key={i.v} role="radio" aria-checked={value === i.v} className={value === i.v ? "on" : ""} title={i.title}
+          onClick={() => onChange(i.v)}>{i.label}</button>
+      ))}
+    </span>
   );
 }

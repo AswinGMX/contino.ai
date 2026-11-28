@@ -132,6 +132,15 @@ class RetryConfig(BaseModel):
     backoff_seconds: list[float] = Field(default_factory=lambda: [2, 6])
 
 
+class AgentsConfig(BaseModel):
+    """Image Agent + Review Agent loop: draw -> check -> fix until it passes or a limit is hit."""
+    enabled: bool = True             # default for new generations (the UI can switch it per request)
+    max_rounds: int = 3              # image draws per picture, the first one included
+    cost_cap_usd: float = 0.50       # per picture, all agent rounds together
+    min_gain: float = 2.0            # stop when a round improves the best score by less than this
+    library_pass_score: int = 80     # library pictures: check score needed (0-100)
+
+
 class JobsConfig(BaseModel):
     workers: int = 6
     image_concurrency: int = 4
@@ -155,6 +164,7 @@ class AppConfig(BaseModel):
     pricing: dict[str, dict[str, float]]
     retries: RetryConfig
     jobs: JobsConfig
+    agents: AgentsConfig = AgentsConfig()
 
     def price(self, model: str) -> dict[str, float]:
         return self.pricing.get(model) or self.pricing["default"]

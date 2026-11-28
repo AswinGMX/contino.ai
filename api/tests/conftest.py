@@ -59,7 +59,9 @@ class FakeOpenAI:
 
     def __init__(self):
         self.calls: list[tuple[str, dict]] = []
-        self.review_scores: dict[str, dict] = {}
+        self.review_scores: dict[str, dict | list[dict]] = {}   # a list = one entry per review, last one repeats
+        self.review_issues: dict[str, list[dict] | list[list[dict]]] = {}   # list of lists = one per review
+        self.check_scores: list[int] = []                       # library AI check scores in order (default 88)
         self.fail_next: list[Exception] = []
         self.chat = SimpleNamespace(completions=SimpleNamespace(create=self._chat))
         self.images = SimpleNamespace(generate=self._gen, edit=self._edit)
@@ -75,15 +77,21 @@ class FakeOpenAI:
         if "Shot Planner" in system:
             content = json.dumps(PLAN)
         elif "art director" in system:
-            content = json.dumps({"score": 88, "issues": [{"problem": "slight blur", "fix": "sharpen the face", "severity": "minor"}],
+            sc = self.check_scores.pop(0) if len(self.check_scores) > 1 else (self.check_scores or [88])[0]
+            content = json.dumps({"score": sc, "issues": [{"problem": "slight blur", "fix": "sharpen the face", "severity": "minor"}],
                                   "notes": "fine", "suggested_fix": "sharpen the face"})
         else:
             text = kw["messages"][1]["content"][0]["text"]
             shot_id = json.loads(text.split("## DATA\n", 1)[1])["shot_data"]["shot_id"]
             scores = self.review_scores.get(shot_id, {"character": 9, "quality": 9, "background": 8, "emotion": 8,
                                                       "continuity": 8, "framing": 9})
+            if isinstance(scores, list):
+                scores = scores.pop(0) if len(scores) > 1 else scores[0]
+            issues = self.review_issues.get(shot_id, [])
+            if issues and isinstance(issues[0], list):
+                issues = issues.pop(0) if len(issues) > 1 else issues[0]
             content = json.dumps({"shot_id": shot_id, "scores": scores, "notes": "looks right",
-                                  "suggested_fix": ""})
+                                  "suggested_fix": "", "issues": issues})
         usage = SimpleNamespace(prompt_tokens=1200, completion_tokens=150,
                                 prompt_tokens_details=SimpleNamespace(cached_tokens=200, image_tokens=300))
         return SimpleNamespace(choices=[SimpleNamespace(message=SimpleNamespace(content=content))], usage=usage)

@@ -21,8 +21,8 @@ export default function PlanPage({ pid }: { pid: string }) {
   const dirty = useMemo(() => !!draft && !!q.data && JSON.stringify(draft) !== JSON.stringify(q.data.plan), [draft, q.data]);
 
   const refresh = () => {
-    ["plan", "overview", "library"].forEach((k) => qc.invalidateQueries({ queryKey: [k, pid] }));
-    qc.invalidateQueries({ queryKey: ["projects"] });
+    void qc.invalidateQueries({ queryKey: ["projects"] });
+    return Promise.all(["plan", "overview", "library"].map((k) => qc.invalidateQueries({ queryKey: [k, pid] })));
   };
   if (q.isLoading || !q.data) return <Loading />;
   const v = q.data;
@@ -33,7 +33,7 @@ export default function PlanPage({ pid }: { pid: string }) {
   if (v.parse_status === "failed") {
     return (
       <NextBar step={1} tone="warn" icon="alert" title="We couldn’t read this PDF" text={v.parse_error}>
-        <ActionButton kind="primary" icon="refresh" onClick={async () => { await api.reparse(pid); refresh(); }}>Try again</ActionButton>
+        <ActionButton kind="primary" icon="refresh" onClick={async () => { await api.reparse(pid); await refresh(); }}>Try again</ActionButton>
       </NextBar>
     );
   }
@@ -72,8 +72,8 @@ export default function PlanPage({ pid }: { pid: string }) {
           text={<>We found <b>{plan.characters.length} characters</b>, <b>{plan.locations.length} places</b> and <b>{nShots} shots</b>. Fix anything wrong with the pencil icons, then approve.</>}>
           {v.source_url && <a className="btn" href={v.source_url} target="_blank" rel="noreferrer"><Icon name="file" size={15} />Open PDF</a>}
           <ActionButton kind="text" icon="refresh" title="Read the PDF again from scratch (about 10¢)"
-            onClick={async () => { await api.reparse(pid); toast.info("Reading the PDF again"); refresh(); }}>Read again</ActionButton>
-          <ActionButton kind="primary" icon="check" onClick={async () => { await api.approvePlan(pid); toast.ok("Plan approved"); refresh(); }}>Approve the plan</ActionButton>
+            onClick={async () => { await api.reparse(pid); toast.info("Reading the PDF again"); await refresh(); }}>Read again</ActionButton>
+          <ActionButton kind="primary" icon="check" onClick={async () => { await api.approvePlan(pid); toast.ok("Plan approved"); await refresh(); }}>Approve the plan</ActionButton>
         </NextBar>
       )}
 

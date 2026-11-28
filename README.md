@@ -89,6 +89,26 @@ Built for Track 02 (Characters, Locations & Shot Images).
 
 ---
 
+## The two AI agents
+
+Every picture the app draws (characters, places, storyboard shots) is handled by two agents working together:
+
+- **🎨 Image Agent (the artist):** draws the picture, and when it gets problems back, fixes them, always starting from its best version so far.
+- **🔍 Review Agent (the critic):** scores the picture (same AI check as above), lists exact problems, and decides: **pass**, **send back to fix**, or **stop**.
+
+```
+Image Agent draws v1 → Review Agent: 72 ✗ "left hand has six fingers"
+Image Agent fixes   → Review Agent: 88 ✓ passed → waits for you to approve
+```
+
+**Limits (in `api/config.yaml` → `agents:`):** at most **3 rounds** per picture, **$0.50** per picture, and stop early if a round improves the score by less than 2 points. When they stop, the best version becomes current (a free copy, no new image).
+
+**You stay in charge:**
+- The agents **never approve**. You do.
+- Each picture shows a live log of what each agent did, the round, and the cost, with a **Stop** button.
+- Your own fix, upload, version pick or approval takes over immediately and stops the agents.
+- They are always on. To turn them off for everyone, set `agents: enabled: false` in `api/config.yaml`.
+
 ## Rules that are always on
 
 | Rule | What it means |

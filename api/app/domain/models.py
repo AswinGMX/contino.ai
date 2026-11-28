@@ -224,6 +224,44 @@ class Issue(BaseModel):
     category: IssueCategory = "other"
 
 
+class AgentStep(BaseModel):
+    """One line of the agents' work log, shown live in the app."""
+    at: float = Field(default_factory=now)
+    agent: Literal["image", "review", "system"]
+    text: str
+    version: int | None = None
+    score: float | None = None
+    cost_usd: float = 0.0
+
+
+class AgentRun(BaseModel):
+    """Image Agent + Review Agent working on one picture until it passes or a limit is hit.
+
+    The agents never approve anything: when they finish, the best version is current and waits
+    for a person.
+    """
+    state: Literal["running", "passed", "stopped", "cancelled"] = "running"
+    round: int = 0                    # image draws so far (first draw = round 1)
+    max_rounds: int = 3
+    pass_score: float = 80
+    cost_usd: float = 0.0
+    cost_cap_usd: float = 0.50
+    min_gain: float = 2.0
+    best_version: int | None = None
+    best_score: float | None = None
+    scores: dict[str, float] = Field(default_factory=dict)   # "version" -> score (JSON keys are strings)
+    last_drawn: int | None = None     # version the Image Agent drew last (the one awaiting review)
+    best_fix: str = ""                # the Review Agent's fix list for the best version (library pictures)
+    stop_reason: str = ""
+    started_at: float = Field(default_factory=now)
+    finished_at: float | None = None
+    log: list[AgentStep] = Field(default_factory=list)
+
+    @property
+    def active(self) -> bool:
+        return self.state == "running"
+
+
 class ImageCheck(BaseModel):
     """AI quality check of a library picture (anatomy, artifacts, match to description)."""
     version: int
@@ -249,6 +287,7 @@ class LibraryItem(Record):
     error: str = ""
     check: ImageCheck | None = None   # AI check of the current version
     checking: bool = False
+    agent: AgentRun | None = None     # Image Agent + Review Agent loop, if one ran
 
     @property
     def current(self) -> ImageVersion | None:
@@ -286,6 +325,7 @@ class Panel(Record):
     comment: str = ""
     error: str = ""
     stale_reason: str = ""
+    agent: AgentRun | None = None     # Image Agent + Review Agent loop, if one ran
 
     @property
     def current(self) -> PanelVersion | None:

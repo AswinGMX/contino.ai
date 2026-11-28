@@ -93,3 +93,12 @@ jobs:
   # No separate worker (Vercel): the open browser tab asks the API to run jobs.
   request_lease_seconds: 330    # just over Vercel's 300 s function limit
   browser_parallel_jobs: 3      # jobs one open tab runs at the same time
+
+# Two AI agents per picture: the Image Agent draws/fixes, the Review Agent scores and decides.
+# Loop: draw -> check -> fix the listed problems (from the best version) -> check ... until it passes.
+agents:
+  enabled: true          # default for new generations (switchable in the app)
+  max_rounds: 3          # image draws per picture, first one included
+  cost_cap_usd: 0.50     # per picture, all rounds together
+  min_gain: 2            # stop if a round improves the best score by less than this
+  library_pass_score: 80 # character / place pictures: AI check score needed (0-100)

@@ -2,6 +2,7 @@ import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { useState } from "react";
 import { Link } from "react-router-dom";
 import { api, isBusy, LibraryItem, LibraryView } from "../api";
+import { AgentPanel } from "../components/agent";
 import { Icon } from "../components/icons";
 import { IssueList, ScoreRing } from "../components/check";
 import { ActionButton, CommentAction, Loading, NextBar, OkDot, StatusPill, Tabs, Thumb, UploadButton, useLightbox, useToast } from "../components/ui";
@@ -18,9 +19,10 @@ export default function LibraryPage({ pid }: { pid: string }) {
   const [filter, setFilter] = useState<Filter>("all");
   const q = useQuery({
     queryKey: ["library", pid], queryFn: () => api.library(pid),
-    refetchInterval: (s) => (s.state.data && allItems(s.state.data).some((i) => isBusy(i.status)) ? 2000 : false),
+    refetchInterval: (s) => (s.state.data && allItems(s.state.data).some((i) => isBusy(i.status) || i.checking || i.agent?.state === "running") ? 2000 : false),
   });
-  const refresh = () => ["library", "overview"].forEach((k) => qc.invalidateQueries({ queryKey: [k, pid] }));
+  // Resolves once the screen has the new data, so buttons stay busy until the change is visible (no second click).
+  const refresh = () => Promise.all(["library", "overview"].map((k) => qc.invalidateQueries({ queryKey: [k, pid] })));
 
   if (q.isLoading || !q.data) return <Loading />;
   const d = q.data;
@@ -48,7 +50,7 @@ export default function LibraryPage({ pid }: { pid: string }) {
         text="We draw each one from its description in the plan. Prefer your own art? Use Upload on any card instead.">
         <ActionButton kind="primary" icon="sparkles" onClick={async () => {
           for (const i of missing) await api.generateItem(pid, i.id);
-          toast.info(`Making ${missing.length} pictures`); refresh();
+          toast.info(`Making ${missing.length} pictures`); await refresh();
         }}>Create {missing.length} picture{missing.length > 1 ? "s" : ""}</ActionButton>
       </NextBar>
     );
@@ -58,7 +60,7 @@ export default function LibraryPage({ pid }: { pid: string }) {
         text="Each picture marked “Check & approve” is waiting for you. Not right? Click Change and say what to fix in one line.">
         {waiting.length > 1 && <ActionButton kind="primary" icon="check" onClick={async () => {
           for (const i of waiting) await api.approveItem(pid, i.id);
-          toast.ok(`Approved ${waiting.length} pictures`); refresh();
+          toast.ok(`Approved ${waiting.length} pictures`); await refresh();
         }}>Approve all {waiting.length}</ActionButton>}
       </NextBar>
     );
@@ -68,7 +70,7 @@ export default function LibraryPage({ pid }: { pid: string }) {
         text={`Each character gets a face for every feeling in the story. All of a character’s faces are drawn on one sheet: ${exprTodo.length} image${exprTodo.length > 1 ? "s" : ""} in total.`}>
         <ActionButton kind="primary" icon="sparkles" onClick={async () => {
           for (const g of exprTodo) await api.generateReactionSheet(pid, g.character.id);
-          toast.info("Drawing expressions"); refresh();
+          toast.info("Drawing expressions"); await refresh();
         }}>Create expressions</ActionButton>
       </NextBar>
     );
@@ -115,6 +117,7 @@ export default function LibraryPage({ pid }: { pid: string }) {
                   <div className="row" style={{ gap: 6 }}><b>{g.location.name}</b><StatusPill status={g.item.status} /></div>
                   <p className="faint small clamp-2">{g.location.description}</p>
                   <ItemNotes item={g.item} />
+                  <ItemAgent pid={pid} item={g.item} onChange={refresh} />
                   <ItemCheck pid={pid} item={g.item} onChange={refresh} />
                   <ItemActions pid={pid} item={g.item} onChange={refresh} />
                 </div>
@@ -127,7 +130,7 @@ export default function LibraryPage({ pid }: { pid: string }) {
   );
 }
 
-function CharacterRow({ pid, g, onChange }: { pid: string; g: Group; onChange: () => void }) {
+function CharacterRow({ pid, g, onChange }: { pid: string; g: Group; onChange: () => Promise<unknown> }) {
   const toast = useToast();
   const lightbox = useLightbox();
   const [sel, setSel] = useState<string | null>(null);
@@ -150,6 +153,7 @@ function CharacterRow({ pid, g, onChange }: { pid: string; g: Group; onChange: (
           <span className="faint small clamp-2">{g.character.description}</span>
         </div>
         {base && <ItemNotes item={base} />}
+        {base && <ItemAgent pid={pid} item={base} onChange={onChange} />}
         {base && <ItemCheck pid={pid} item={base} onChange={onChange} />}
         {base && <ItemActions pid={pid} item={base} onChange={onChange} />}
 
@@ -160,11 +164,11 @@ function CharacterRow({ pid, g, onChange }: { pid: string; g: Group; onChange: (
               {!g.reactions_locked && !baseWrong && (
                 <div className="hstack" style={{ gap: 6 }}>
                   {waiting > 1 && <ActionButton size="sm" icon="check" onClick={async () => {
-                    const r = await api.approveAllReactions(pid, g.character.id); toast.ok(`Approved ${r.approved.length} expressions`); onChange();
+                    const r = await api.approveAllReactions(pid, g.character.id); toast.ok(`Approved ${r.approved.length} expressions`); await onChange();
                   }}>Approve all {waiting}</ActionButton>}
                   {todo > 0 && <CommentAction kind="soft" icon="sparkles" optional label={`Create ${todo} expression${todo > 1 ? "s" : ""}`}
                     submitLabel="Create" placeholder="Optional note, e.g. keep the same scarf"
-                    onSubmit={async (c) => { await api.generateReactionSheet(pid, g.character.id, c); toast.info(`Drawing ${name}’s expressions`); onChange(); }} />}
+                    onSubmit={async (c) => { await api.generateReactionSheet(pid, g.character.id, c); toast.info(`Drawing ${name}’s expressions`); await onChange(); }} />}
                 </div>
               )}
             </div>
@@ -201,8 +205,15 @@ function CharacterRow({ pid, g, onChange }: { pid: string; g: Group; onChange: (
                 {selected ? (
                   <div className="inline-panel" style={{ flexDirection: "column", alignItems: "stretch" }}>
                     <div className="hstack"><b className="cap small">{selected.emotion}</b><StatusPill status={selected.status} /></div>
+                    <ItemAgent pid={pid} item={selected} onChange={onChange} />
                     <ItemCheck pid={pid} item={selected} onChange={onChange} />
-                    <ItemActions pid={pid} item={selected} onChange={onChange} />
+                    <ItemActions pid={pid} item={selected} onChange={onChange} onApproved={async () => {
+                      const i = g.reactions.findIndex((x) => x.id === selected.id);
+                      const order = [...g.reactions.slice(i + 1), ...g.reactions.slice(0, Math.max(0, i))];
+                      const nxt = order.find((x) => x.status === "needs_approval");
+                      await onChange();
+                      setSel(nxt ? nxt.id : null);
+                    }} />
                   </div>
                 ) : waiting > 0 && <span className="faint small">Click a face to approve it or ask for a change.</span>}
               </>
@@ -214,6 +225,13 @@ function CharacterRow({ pid, g, onChange }: { pid: string; g: Group; onChange: (
   );
 }
 
+function ItemAgent({ pid, item, onChange }: { pid: string; item: LibraryItem; onChange: () => Promise<unknown> }) {
+  const toast = useToast();
+  if (!item.agent) return null;
+  return <AgentPanel agent={item.agent}
+    onStop={async () => { await api.stopItemAgent(pid, item.id); toast.info("Agents stopped. The step in progress will finish."); await onChange(); }} />;
+}
+
 function ItemNotes({ item }: { item: LibraryItem }) {
   const cur = item.versions[item.versions.length - 1];
   if (item.status === "stale") return <span className="warn-text small">{item.error || "Its main picture changed, so this needs a new version."}</span>;
@@ -222,18 +240,21 @@ function ItemNotes({ item }: { item: LibraryItem }) {
   return null;
 }
 
-function ItemActions({ pid, item, onChange }: { pid: string; item: LibraryItem; onChange: () => void }) {
+function ItemActions({ pid, item, onChange, onApproved }: {
+  pid: string; item: LibraryItem; onChange: () => Promise<unknown>; onApproved?: () => Promise<void>;
+}) {
+  const afterApprove = () => (onApproved ? onApproved() : onChange());
   const toast = useToast();
   if (isBusy(item.status)) return <span className="faint small hstack" style={{ gap: 6 }}><span className="spinner" style={{ width: 12, height: 12 }} />Creating a new version…</span>;
   const has = item.versions.length > 0;
   const upload = <UploadButton label={has ? "Replace with my own image" : "Upload my own"} iconOnly={has} kind={has ? "text" : "secondary"}
     accept="image/png,image/jpeg,image/webp"
-    onFile={async (f) => { await api.uploadItem(pid, item.id, f); toast.ok("Uploaded. Check it and approve."); onChange(); }} />;
+    onFile={async (f) => { await api.uploadItem(pid, item.id, f); toast.ok("Uploaded. Check it and approve."); await onChange(); }} />;
 
   if (!has) {
     return (
       <div className="hstack" style={{ gap: 6 }}>
-        <ActionButton kind="primary" size="sm" icon="sparkles" onClick={async () => { await api.generateItem(pid, item.id); onChange(); }}>Create</ActionButton>
+        <ActionButton kind="primary" size="sm" icon="sparkles" onClick={async () => { await api.generateItem(pid, item.id); await onChange(); }}>Create</ActionButton>
         {upload}
       </div>
     );
@@ -241,7 +262,7 @@ function ItemActions({ pid, item, onChange }: { pid: string; item: LibraryItem; 
   const startOver = (
     <CommentAction kind="text" icon="sparkles" optional label="Start over" submitLabel="Create new"
       placeholder="Optional: what it should look like" hint="Draws a brand-new picture from the description instead of editing this one."
-      onSubmit={async (c) => { await api.generateItem(pid, item.id, c, undefined, true); toast.info("Creating a new picture"); onChange(); }} />
+      onSubmit={async (c) => { await api.generateItem(pid, item.id, c, undefined, true); toast.info("Creating a new picture"); await onChange(); }} />
   );
   const cur = item.versions[item.versions.length - 1];
   const wrong = !!(item.check && cur && cur.source !== "uploaded" && item.check.version === cur.n && !item.check.error && item.check.score < 50);
@@ -250,10 +271,10 @@ function ItemActions({ pid, item, onChange }: { pid: string; item: LibraryItem; 
       <div className="hstack" style={{ gap: 6 }}>
         {wrong
           ? <ActionButton kind="secondary" size="sm" icon="check" title="The AI check says this shows the wrong subject"
-              onClick={async () => { await api.approveItem(pid, item.id); toast.ok("Approved"); onChange(); }}>Approve anyway</ActionButton>
-          : <ActionButton kind="success" size="sm" icon="check" onClick={async () => { await api.approveItem(pid, item.id); toast.ok("Approved"); onChange(); }}>Approve</ActionButton>}
+              onClick={async () => { await api.approveItem(pid, item.id); toast.ok("Approved"); await afterApprove(); }}>Approve anyway</ActionButton>
+          : <ActionButton kind="success" size="sm" icon="check" onClick={async () => { await api.approveItem(pid, item.id); toast.ok("Approved"); await afterApprove(); }}>Approve</ActionButton>}
         <CommentAction icon="refresh" label="Change" submitLabel="Redo" placeholder="What should change? e.g. shorter hair"
-          onSubmit={async (c) => { await api.rejectItem(pid, item.id, c); onChange(); }} />
+          onSubmit={async (c) => { await api.rejectItem(pid, item.id, c); await onChange(); }} />
         {startOver}
         {upload}
       </div>
@@ -264,7 +285,7 @@ function ItemActions({ pid, item, onChange }: { pid: string; item: LibraryItem; 
       <div className="hstack" style={{ gap: 6 }}>
         <CommentAction kind="text" icon="refresh" label="Change" submitLabel="Redo" placeholder="What should change?"
           hint="Shots already made with this picture will be marked out of date."
-          onSubmit={async (c) => { await api.rejectItem(pid, item.id, c); onChange(); }} />
+          onSubmit={async (c) => { await api.rejectItem(pid, item.id, c); await onChange(); }} />
         {startOver}
         {upload}
       </div>
@@ -272,13 +293,13 @@ function ItemActions({ pid, item, onChange }: { pid: string; item: LibraryItem; 
   }
   return (
     <div className="hstack" style={{ gap: 6 }}>
-      <ActionButton kind="primary" size="sm" icon="refresh" onClick={async () => { await api.generateItem(pid, item.id); onChange(); }}>Try again</ActionButton>
+      <ActionButton kind="primary" size="sm" icon="refresh" onClick={async () => { await api.generateItem(pid, item.id); await onChange(); }}>Try again</ActionButton>
       {upload}
     </div>
   );
 }
 
-function ItemCheck({ pid, item, onChange }: { pid: string; item: LibraryItem; onChange: () => void }) {
+function ItemCheck({ pid, item, onChange }: { pid: string; item: LibraryItem; onChange: () => Promise<unknown> }) {
   const toast = useToast();
   const cur = item.versions[item.versions.length - 1];
   if (!cur || isBusy(item.status)) return null;
@@ -288,13 +309,13 @@ function ItemCheck({ pid, item, onChange }: { pid: string; item: LibraryItem; on
   if (item.checking) return <span className="faint small hstack" style={{ gap: 6 }}><span className="spinner" style={{ width: 12, height: 12 }} />AI is checking this picture…</span>;
   const c = item.check && item.check.version === cur.n ? item.check : null;
   if (!c) {
-    return <ActionButton kind="text" size="sm" icon="eye" onClick={async () => { await api.checkItem(pid, item.id); onChange(); }}>Run AI check</ActionButton>;
+    return <ActionButton kind="text" size="sm" icon="eye" onClick={async () => { await api.checkItem(pid, item.id); await onChange(); }}>Run AI check</ActionButton>;
   }
   if (c.error) {
     return (
       <span className="hstack small" style={{ gap: 6 }}>
         <span className="err-text">AI check failed</span>
-        <ActionButton kind="text" size="sm" onClick={async () => { await api.checkItem(pid, item.id); onChange(); }}>Try again</ActionButton>
+        <ActionButton kind="text" size="sm" onClick={async () => { await api.checkItem(pid, item.id); await onChange(); }}>Try again</ActionButton>
       </span>
     );
   }
@@ -313,14 +334,14 @@ function ItemCheck({ pid, item, onChange }: { pid: string; item: LibraryItem; on
         <>
           <span className="small err-text">This picture doesn’t show the right subject, so editing it won’t help.</span>
           <ActionButton kind="soft" size="sm" icon="sparkles" title={c.suggested_fix}
-            onClick={async () => { await api.generateItem(pid, item.id, c.suggested_fix.slice(0, 600), undefined, true); toast.info("Creating a new picture"); onChange(); }}>
+            onClick={async () => { await api.generateItem(pid, item.id, c.suggested_fix.slice(0, 600), undefined, true); toast.info("Creating a new picture"); await onChange(); }}>
             Start over with AI
           </ActionButton>
         </>
       )}
       {canFix && c.score >= 50 && (
         <ActionButton kind="soft" size="sm" icon="sparkles" title={c.suggested_fix}
-          onClick={async () => { await api.rejectItem(pid, item.id, c.suggested_fix.slice(0, 600)); toast.info("Fixing the picture"); onChange(); }}>
+          onClick={async () => { await api.rejectItem(pid, item.id, c.suggested_fix.slice(0, 600)); toast.info("Fixing the picture"); await onChange(); }}>
           Fix {c.issues.length > 1 ? `all ${c.issues.length}` : "it"} with AI
         </ActionButton>
       )}

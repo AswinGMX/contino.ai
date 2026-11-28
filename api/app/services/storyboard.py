@@ -9,7 +9,7 @@ from pydantic import BaseModel, Field, field_validator
 from ..config import AppConfig
 from ..domain.models import Board, Final, Issue, Panel, PanelVersion, Plan, Review, Scene, Status
 from ..jobs.queue import enqueue
-from . import imaging, prompts
+from . import agents, imaging, prompts
 from .context import Ctx
 from .gates import (GateError, first_scene_first, library_approved, not_busy, one_line_comment, plan_approved)
 from .llm import CallContext
@@ -22,8 +22,13 @@ _DONE = (Status.needs_approval, Status.approved, Status.in_review, Status.genera
 
 # ------------------------------------------------------------------ commands
 
-def generate_scene(ctx: Ctx, repo: Repo, scene_id: str, quality: str | None = None) -> list[str]:
-    """Queue a draft panel for every shot in the scene that has none (or is stale / failed)."""
+def generate_scene(ctx: Ctx, repo: Repo, scene_id: str, quality: str | None = None,
+                   agent: bool | None = None) -> list[str]:
+    """Queue a draft panel for every shot in the scene that has none (or is stale / failed).
+
+    With agents on, each shot gets an Image Agent + Review Agent loop (draw -> check -> fix).
+    """
+    use_agent = agents.wanted(ctx, agent)
     plan = plan_approved(repo)
     library_approved(repo, plan)
     scene = _scene(plan, scene_id)
@@ -34,8 +39,9 @@ def generate_scene(ctx: Ctx, repo: Repo, scene_id: str, quality: str | None = No
         p = repo.panel(shot.id)
         if p and p.current and p.status in _DONE:
             continue
-        repo.mutate_panel(shot.id, lambda cur, sid=shot.id: (cur or Panel(id=sid, scene_id=scene_id)).model_copy(
-            update={"status": Status.generating, "error": "", "comment": ""}))
+        run = agents.new_run(ctx, ctx.cfg.review.pass_overall) if use_agent else None
+        repo.mutate_panel(shot.id, lambda cur, sid=shot.id, run=run: (cur or Panel(id=sid, scene_id=scene_id)).model_copy(
+            update={"status": Status.generating, "error": "", "comment": "", "agent": run}))
         enqueue(ctx.storage, repo.pid, "panel_generate",
                 {"shot_id": shot.id, "comment": "", "quality": quality}, dedupe_key=f"panel:{repo.pid}:{shot.id}")
         queued.append(shot.id)
@@ -45,7 +51,8 @@ def generate_scene(ctx: Ctx, repo: Repo, scene_id: str, quality: str | None = No
     return queued
 
 
-def fix_panel(ctx: Ctx, repo: Repo, shot_id: str, comment: str, quality: str | None = None) -> Panel:
+def fix_panel(ctx: Ctx, repo: Repo, shot_id: str, comment: str, quality: str | None = None,
+              by_agent: bool = False) -> Panel:
     """Regenerate one panel alone with a one-line comment. The board then needs approval again."""
     plan = plan_approved(repo)
     library_approved(repo, plan)
@@ -61,6 +68,8 @@ def fix_panel(ctx: Ctx, repo: Repo, shot_id: str, comment: str, quality: str | N
         not_busy(cur.status, shot_id)
         return cur.model_copy(update={"status": Status.generating, "comment": comment, "error": ""})
 
+    if not by_agent:
+        agents.cancel_panel(repo, shot_id, "You took over with your own fix.")
     base = best_version(repo, p)
     out = repo.mutate_panel(shot_id, fn)
     repo.mutate_board(scene.id, lambda cur: cur.model_copy(update={"status": Status.generating, "approved_at": None})
@@ -134,6 +143,7 @@ def accept_panel(repo: Repo, shot_id: str) -> Panel:
         raise GateError("not_awaiting_approval", f"{shot_id} is '{p.status}', not waiting for approval.")
     if repo.review(shot_id, p.current.n) is None:
         raise GateError("review_incomplete", "Wait for the AI check to finish first.")
+    agents.cancel_panel(repo, shot_id, "Approved by you.")
     out = repo.mutate_panel(shot_id, lambda cur: cur.model_copy(update={"status": Status.approved})
                             if cur and cur.status == Status.needs_approval else None)
     assert out is not None
@@ -141,7 +151,7 @@ def accept_panel(repo: Repo, shot_id: str) -> Panel:
     return out
 
 
-def improve_panel(ctx: Ctx, repo: Repo, shot_id: str) -> dict:
+def improve_panel(ctx: Ctx, repo: Repo, shot_id: str, by_agent: bool = False) -> dict:
     """'Fix with AI': edit the best version using that version's own problems (never another version's)."""
     p = repo.panel(shot_id)
     if p is None or p.current is None:
@@ -156,11 +166,11 @@ def improve_panel(ctx: Ctx, repo: Repo, shot_id: str) -> dict:
         raise GateError("nothing_to_fix", "The AI check found nothing to fix in this shot.")
     detail = any(i.category in DETAIL_CATEGORIES for i in targets)
     quality = ctx.cfg.image.fix_quality_detail if detail else ctx.cfg.image.draft_quality
-    fix_panel(ctx, repo, shot_id, comment, quality)
+    fix_panel(ctx, repo, shot_id, comment, quality, by_agent=by_agent)
     return {"base_version": base, "quality": quality, "fixing": [i.problem for i in targets]}
 
 
-def restore_version(ctx: Ctx, repo: Repo, shot_id: str, version: int) -> Panel:
+def restore_version(ctx: Ctx, repo: Repo, shot_id: str, version: int, by_agent: bool = False) -> Panel:
     """Make an earlier version current again (free: no image call). Its AI check is reused."""
     plan = plan_approved(repo)
     p = repo.panel(shot_id)
@@ -172,6 +182,8 @@ def restore_version(ctx: Ctx, repo: Repo, shot_id: str, version: int) -> Panel:
         raise GateError("unknown_version", f"Version {version} does not exist.")
     if src.n == p.current.n:
         raise GateError("already_current", "That version is already the current one.")
+    if not by_agent:
+        agents.cancel_panel(repo, shot_id, "You picked a version yourself.")
     n = p.current.n + 1
     old_review = repo.review(shot_id, src.n)
 
@@ -270,12 +282,15 @@ def run_panel(ctx: Ctx, repo: Repo, shot_id: str, comment: str, quality: str, jo
     repo.put_asset(key, img, kind="panel", item_id=shot_id, version=n)
     repo.put_asset(ckey, captioned, kind="panel_captioned", item_id=shot_id, version=n, source="system")
 
+    drew = f"Fixed v{base.n} → drew v{n}" if base else f"Drew v{n}"
+
     def fn(cur: Panel | None) -> Panel:
         cur = cur or Panel(id=shot_id, scene_id=scene.id)
         v = PanelVersion(n=n, image_key=key, captioned_key=ckey, comment=comment, quality=quality,
                          refs_used=refs.used, base_version=base.n if base else None)
         return cur.model_copy(update={"versions": [*cur.versions, v], "status": Status.in_review,
-                                      "comment": "", "error": "", "stale_reason": ""})
+                                      "comment": "", "error": "", "stale_reason": "",
+                                      "agent": agents.on_drawn(cur.agent, n, drew)})
 
     repo.mutate_panel(shot_id, fn)
     compose_board(ctx, repo, plan, scene.id)
@@ -285,6 +300,7 @@ def run_panel(ctx: Ctx, repo: Repo, shot_id: str, comment: str, quality: str, jo
 
 
 def panel_failed(repo: Repo, shot_id: str, error: str) -> None:
+    agents.fail_panel(repo, shot_id, error)
     out = repo.mutate_panel(shot_id, lambda cur: cur.model_copy(update={"status": Status.failed, "error": error[:500]})
                             if cur else None)
     if out:
@@ -374,10 +390,11 @@ def run_review(ctx: Ctx, repo: Repo, shot_id: str, recheck_neighbours: bool, job
     overall, verdict = score(ctx.cfg, out.scores)
     issues = [Issue(problem=i.problem[:240], fix=i.fix[:240], severity="major" if i.severity == "major" else "minor",
                     category=_cat(i.category)) for i in out.issues if i.problem.strip()][:8]
-    repo.save_review(Review(id=f"{shot_id}:v{version}", shot_id=shot_id, panel_version=version, scores=out.scores,
-                            overall=overall, verdict=verdict, notes=out.notes[:600],
-                            suggested_fix=combined_fix(out.suggested_fix, issues), issues=issues,
-                            neighbour_versions=neighbour_versions, model=ctx.cfg.models.vision))
+    review = Review(id=f"{shot_id}:v{version}", shot_id=shot_id, panel_version=version, scores=out.scores,
+                    overall=overall, verdict=verdict, notes=out.notes[:600],
+                    suggested_fix=combined_fix(out.suggested_fix, issues), issues=issues,
+                    neighbour_versions=neighbour_versions, model=ctx.cfg.models.vision)
+    repo.save_review(review)
 
     def fn(cur: Panel | None) -> Panel | None:
         if cur is None or cur.current is None or cur.current.n != version or cur.status != Status.in_review:
@@ -397,9 +414,12 @@ def run_review(ctx: Ctx, repo: Repo, shot_id: str, recheck_neighbours: bool, job
                     enqueue(ctx.storage, repo.pid, "panel_review", {"shot_id": nb.id, "recheck_neighbours": False},
                             dedupe_key=f"review:{repo.pid}:{nb.id}:v{np_.current.n}:after:{shot_id}:v{version}")
     refresh_board_status(repo, plan, scene.id)
+    # Review Agent: pass, send back to the Image Agent with the problems, or stop and keep the best.
+    agents.after_panel_review(ctx, repo, shot_id, review)
 
 
 def review_failed(repo: Repo, shot_id: str, error: str) -> None:
+    agents.fail_panel(repo, shot_id, f"AI check failed: {error}")
     # The panel image exists; leave it reviewable by hand with the error visible.
     out = repo.mutate_panel(shot_id, lambda cur: cur.model_copy(update={"status": Status.failed,
                                                                           "error": f"review: {error[:480]}"})

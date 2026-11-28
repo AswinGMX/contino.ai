@@ -14,7 +14,7 @@ from pydantic import BaseModel, Field
 from ..domain.models import (ImageCheck, ImageVersion, Issue, LibraryItem, Plan, Status, char_item_id, loc_item_id,
                              reaction_item_id, slugify)
 from ..jobs.queue import enqueue
-from . import imaging, prompts
+from . import agents, imaging, prompts
 from .context import Ctx
 from .gates import GateError, awaiting_approval, base_reference_approved, not_busy, one_line_comment, plan_approved
 from .llm import CallContext
@@ -57,7 +57,13 @@ def _key(repo: Repo, item: LibraryItem, n: int) -> str:
 # ------------------------------------------------------------------ commands
 
 def request_generate(ctx: Ctx, repo: Repo, item_id: str, comment: str = "", quality: str | None = None,
-                     fresh: bool = False) -> LibraryItem:
+                     fresh: bool = False, agent: bool | None = None, by_agent: bool = False,
+                     base_version: int | None = None) -> LibraryItem:
+    """Queue a picture. With agents on, the Image Agent + Review Agent loop runs until it passes.
+
+    by_agent: called by the agents themselves for their next round (keeps the running loop).
+    base_version: edit this version instead of the latest one (the agents edit their best so far).
+    """
     plan_approved(repo)
     item = repo.item(item_id)
     not_busy(item.status, item.name)
@@ -66,14 +72,21 @@ def request_generate(ctx: Ctx, repo: Repo, item_id: str, comment: str = "", qual
         _base_not_wrong_subject(repo, item.subject_id)
     comment = one_line_comment(comment, required=False)
 
+    run = None if by_agent else (agents.new_run(ctx, ctx.cfg.agents.library_pass_score)
+                                 if agents.wanted(ctx, agent) else None)
+
     def fn(cur: LibraryItem | None) -> LibraryItem | None:
         assert cur is not None
         not_busy(cur.status, cur.name)
-        return cur.model_copy(update={"status": Status.generating, "comment": comment, "error": ""})
+        update = {"status": Status.generating, "comment": comment, "error": ""}
+        if not by_agent:
+            update["agent"] = run
+        return cur.model_copy(update=update)
 
     out = repo.mutate_item(item_id, fn)
     enqueue(ctx.storage, repo.pid, "library_generate",
-            {"item_id": item_id, "comment": comment, "quality": quality or ctx.cfg.image.final_quality, "fresh": fresh},
+            {"item_id": item_id, "comment": comment, "quality": quality or ctx.cfg.image.final_quality, "fresh": fresh,
+             "base_version": base_version},
             dedupe_key=f"lib:{repo.pid}:{item_id}")
     assert out is not None
     return out
@@ -89,6 +102,7 @@ def upload(ctx: Ctx, repo: Repo, item_id: str, data: bytes) -> LibraryItem:
         png = imaging.validate_upload(data)
     except ValueError as exc:
         raise GateError("invalid_image", str(exc)) from exc
+    agents.cancel_item(repo, item_id, "You uploaded your own picture.")
     n = (item.current.n + 1) if item.current else 1
     key = _key(repo, item, n)
     repo.put_asset(key, png, kind=_asset_kind(item), item_id=item.id, version=n, source="uploaded")
@@ -111,6 +125,7 @@ def approve(repo: Repo, item_id: str) -> LibraryItem:
     item = repo.item(item_id)
     awaiting_approval(item.status, item.name)
     previous = item.approved_version
+    agents.cancel_item(repo, item_id, "Approved by you.")
 
     def fn(cur: LibraryItem | None) -> LibraryItem | None:
         assert cur is not None and cur.current is not None
@@ -124,7 +139,8 @@ def approve(repo: Repo, item_id: str) -> LibraryItem:
     return out
 
 
-def reject(ctx: Ctx, repo: Repo, item_id: str, comment: str, quality: str | None = None) -> LibraryItem:
+def reject(ctx: Ctx, repo: Repo, item_id: str, comment: str, quality: str | None = None,
+           agent: bool | None = None) -> LibraryItem:
     """Reject with one short comment; the item is regenerated with that comment applied."""
     comment = one_line_comment(comment, required=True)
     item = repo.item(item_id)
@@ -132,13 +148,13 @@ def reject(ctx: Ctx, repo: Repo, item_id: str, comment: str, quality: str | None
         raise GateError("not_rejectable", f"{item.name} is '{item.status}'.")
     repo.mutate_item(item_id, lambda cur: cur.model_copy(update={"status": Status.rejected, "comment": comment})
                      if cur else None)
-    return request_generate(ctx, repo, item_id, comment=comment, quality=quality)
+    return request_generate(ctx, repo, item_id, comment=comment, quality=quality, agent=agent)
 
 
 # ------------------------------------------------------------------ job body
 
 def run_generate(ctx: Ctx, repo: Repo, item_id: str, comment: str, quality: str, job_id: str = "",
-                 fresh: bool = False) -> None:
+                 fresh: bool = False, base_version: int | None = None) -> None:
     plan = repo.must_plan().plan
     item = repo.item(item_id)
     style = plan.style
@@ -173,8 +189,9 @@ def run_generate(ctx: Ctx, repo: Repo, item_id: str, comment: str, quality: str,
     # AI check said the previous picture shows the wrong subject (editing it would keep the mistake).
     wrong_subject = bool(item.check and item.current and item.current.source != "uploaded"
                          and item.check.version == item.current.n and item.check.score < 50)
-    if comment and item.current is not None and not fresh and not wrong_subject:
-        refs.append(("previous.png", imaging.downscale(ctx.storage.get_image(item.current.image_key), 768, fmt="PNG")))
+    base_v = next((v for v in item.versions if v.n == base_version), None) or item.current
+    if comment and base_v is not None and not fresh and not wrong_subject:
+        refs.append(("previous.png", imaging.downscale(ctx.storage.get_image(base_v.image_key), 768, fmt="PNG")))
         data.setdefault("reference_images", []).append(f"image {len(refs)}: previous attempt to revise")
 
     img = ctx.llm.image(CallContext(repo.pid, f"LIB:{item.name}{':' + item.emotion if item.emotion else ''}",
@@ -192,18 +209,23 @@ def run_generate(ctx: Ctx, repo: Repo, item_id: str, comment: str, quality: str,
     key = _key(repo, fresh, n)
     repo.put_asset(key, img, kind=_asset_kind(fresh), item_id=fresh.id, version=n)
 
+    edited = comment and base_v is not None and not fresh and not wrong_subject
+    drew = f"Fixed v{base_v.n} → drew v{n}" if edited and base_v else f"Drew v{n}"
+
     def fn(cur: LibraryItem | None) -> LibraryItem | None:
         assert cur is not None
         v = ImageVersion(n=n, image_key=key, source="generated", comment=comment, quality=quality,
                          refs_used=refs_used)
         return cur.model_copy(update={"versions": [*cur.versions, v], "status": Status.needs_approval,
-                                      "comment": "", "error": "", "check": None})
+                                      "comment": "", "error": "", "check": None,
+                                      "agent": agents.on_drawn(cur.agent, n, drew)})
 
     repo.mutate_item(item_id, fn)
     request_check(ctx, repo, item_id)
 
 
 def generate_failed(repo: Repo, item_id: str, error: str) -> None:
+    agents.fail_item(repo, item_id, error)
     repo.mutate_item(item_id, lambda cur: cur.model_copy(update={"status": Status.failed, "error": error[:500]})
                      if cur else None)
 
@@ -229,7 +251,7 @@ def request_reaction_sheet(ctx: Ctx, repo: Repo, character_id: str, comment: str
         raise GateError("nothing_to_generate", "Every reaction for this character is approved or in progress.")
     ids = [t.id for t in targets]
     for iid in ids:
-        repo.mutate_item(iid, lambda cur: cur.model_copy(update={"status": Status.generating, "error": ""})
+        repo.mutate_item(iid, lambda cur: cur.model_copy(update={"status": Status.generating, "error": "", "agent": None})
                          if cur and cur.status not in (Status.generating, Status.in_review) else None)
     enqueue(ctx.storage, repo.pid, "reaction_sheet",
             {"character_id": character_id, "item_ids": ids, "comment": comment,
@@ -386,8 +408,36 @@ def run_check(ctx: Ctx, repo: Repo, item_id: str, version: int, job_id: str = ""
     repo.mutate_item(item_id, lambda cur: cur.model_copy(update={"check": check, "checking": False})
                      if cur and cur.current and cur.current.n == version else
                      (cur.model_copy(update={"checking": False}) if cur else None))
+    # Review Agent: pass, send back to the Image Agent with the fixes, or stop and keep the best.
+    agents.after_library_check(ctx, repo, item_id, check)
 
 
 def check_failed(repo: Repo, item_id: str, version: int, error: str) -> None:
+    agents.fail_item(repo, item_id, f"AI check failed: {error}")
     repo.mutate_item(item_id, lambda cur: cur.model_copy(update={
         "checking": False, "check": ImageCheck(version=version, score=0, error=error[:300])}) if cur else None)
+
+
+def restore_version(repo: Repo, item_id: str, version: int) -> LibraryItem:
+    """Make an earlier version current again as a new version (free: no image call). Its check is reused."""
+    item = repo.item(item_id)
+    not_busy(item.status, item.name)
+    src = next((v for v in item.versions if v.n == version), None)
+    if src is None:
+        raise GateError("unknown_version", f"Version {version} does not exist.")
+    agent_scores = item.agent.scores if item.agent else {}
+
+    def fn(cur: LibraryItem | None) -> LibraryItem | None:
+        assert cur is not None and cur.current is not None
+        not_busy(cur.status, cur.name)
+        n = cur.current.n + 1
+        v = src.model_copy(update={"n": n, "comment": f"restored v{src.n}"})
+        score = agent_scores.get(str(src.n))
+        check = ImageCheck(version=n, score=int(score), notes=f"Same picture as v{src.n}.",
+                           model=cur.check.model if cur.check else "") if score is not None else None
+        return cur.model_copy(update={"versions": [*cur.versions, v], "status": Status.needs_approval,
+                                      "check": check, "checking": False})
+
+    out = repo.mutate_item(item_id, fn)
+    assert out is not None
+    return out
