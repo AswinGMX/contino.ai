@@ -114,6 +114,13 @@ class FakeOpenAI:
         return self._maybe_stream(kw, "image_edit")
 
 
+PASSWORD = "correct-horse-42"
+
+
+def signup(client, email: str, password: str = PASSWORD):
+    return client.post("/api/auth/signup", json={"email": email, "password": password, "confirm_password": password})
+
+
 @pytest.fixture
 def env(tmp_path: Path, monkeypatch):
     settings = Settings(openai_api_key="test", embedded_worker=False,
@@ -137,8 +144,9 @@ def env(tmp_path: Path, monkeypatch):
     from app.main import create_app
     app = create_app()
     with TestClient(app) as client:
-        r = client.post("/api/auth/login", json={"email": "Tester@Example.com", "name": "Tester"})
-        assert r.status_code == 200, r.text
+        r = client.post("/api/auth/signup", json={"email": "Tester@Example.com", "name": "Tester",
+                                                  "password": PASSWORD, "confirm_password": PASSWORD})
+        assert r.status_code == 201, r.text
         yield SimpleNamespace(client=client, ctx=ctx, fake=fake, storage=storage, settings=settings,
                               drain=lambda: drain(storage))
     set_ctx(None)

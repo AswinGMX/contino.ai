@@ -10,6 +10,8 @@ import openai
 
 from app.storage.base import GLOBAL
 
+from .conftest import PASSWORD, signup
+
 
 def _err(r):
     return r.json()["error"]["code"]
@@ -430,7 +432,7 @@ def test_users_own_their_projects(env):
     assert anon.get("/api/projects").status_code == 401
     # another user sees nothing of tester's work
     other = TestClient(c.app)
-    other.post("/api/auth/login", json={"email": "someone.else@example.com"})
+    signup(other, "someone.else@example.com")
     assert other.get("/api/projects").json() == []
     assert other.get(f"/api/projects/{pid}").status_code == 404
     assert other.get(f"/api/projects/{pid}/plan").status_code == 404
@@ -466,7 +468,7 @@ def test_browser_runs_jobs_without_worker(env):
 
     # Another user's run call cannot touch this project (owner check: 404).
     c.post("/api/auth/logout")
-    c.post("/api/auth/login", json={"email": "someone@else.com", "name": "Else"})
+    signup(c, "someone@else.com")
     assert c.post(f"/api/projects/{pid}/jobs/run").status_code == 404
 
 
@@ -476,3 +478,77 @@ def test_run_job_disabled_when_worker_mode(env):
     pid = c.post("/api/projects", files={"file": ("Shot-Planner_Test.pdf", b"%PDF-1.4 fake", "application/pdf")}).json()["id"]
     assert c.post(f"/api/projects/{pid}/jobs/run").json() == {"ran": None, "disabled": True}
     assert len(c.get(f"/api/projects/{pid}/jobs").json()) == 1  # still queued for the worker
+
+
+# ------------------------------------------------------------------ accounts and passwords
+
+def test_signup_then_login_with_password(env):
+    from fastapi.testclient import TestClient
+    app = env.client.app
+    c = TestClient(app)
+    bad = c.post("/api/auth/signup", json={"email": "new@x.io", "password": "abcd1234", "confirm_password": "abcd12345"})
+    assert bad.status_code == 400 and _err(bad) == "password_mismatch"
+    weak = c.post("/api/auth/signup", json={"email": "new@x.io", "password": "short1", "confirm_password": "short1"})
+    assert weak.status_code == 400 and _err(weak) == "weak_password"
+    nonum = c.post("/api/auth/signup", json={"email": "new@x.io", "password": "lettersonly", "confirm_password": "lettersonly"})
+    assert _err(nonum) == "weak_password"
+
+    r = signup(c, "New@X.io")
+    assert r.status_code == 201 and r.json()["user"]["email"] == "new@x.io" and r.json()["token"]
+    assert _err(signup(TestClient(app), "new@x.io")) == "account_exists"     # cannot take over an account
+
+    # the password itself is never stored, only an Argon2id hash
+    stored = env.storage.get_credentials("new@x.io")["password_hash"]
+    assert stored.startswith("$argon2id$") and PASSWORD not in stored
+    assert "password_hash" not in env.storage.get_user("new@x.io")
+
+    fresh = TestClient(app)
+    wrong = fresh.post("/api/auth/login", json={"email": "new@x.io", "password": "nope-nope-1"})
+    unknown = fresh.post("/api/auth/login", json={"email": "ghost@x.io", "password": "nope-nope-1"})
+    assert wrong.status_code == unknown.status_code == 401
+    assert wrong.json() == unknown.json()            # same answer: does not reveal who has an account
+    ok = fresh.post("/api/auth/login", json={"email": "NEW@x.io", "password": PASSWORD})
+    assert ok.status_code == 200 and fresh.get("/api/auth/me").json()["user"]["email"] == "new@x.io"
+
+
+def test_bearer_token_without_cookies(env):
+    """Cross-domain browsers that block third-party cookies use the Authorization header."""
+    from fastapi.testclient import TestClient
+    app = env.client.app
+    token = signup(TestClient(app), "bearer@x.io").json()["token"]
+    c = TestClient(app)                              # no cookie jar shared
+    assert c.get("/api/projects").status_code == 401
+    assert c.get("/api/projects", headers={"Authorization": f"Bearer {token}"}).status_code == 200
+    assert c.get("/api/projects", headers={"Authorization": "Bearer forged.token"}).status_code == 401
+
+
+def test_media_token_only_opens_files(env):
+    from fastapi.testclient import TestClient
+    pid = setup_project(env)
+    media = env.client.get("/api/auth/me").json()["media_token"]
+    c = TestClient(env.client.app)
+    assert c.get(f"/api/projects/{pid}/usage.csv", params={"st": media}).status_code == 200
+    # the same token cannot call normal endpoints or act as a session
+    assert c.get(f"/api/projects/{pid}", params={"st": media}).status_code == 401
+    assert c.get("/api/projects", headers={"Authorization": f"Bearer {media}"}).status_code == 401
+    assert c.get(f"/api/projects/{pid}/usage.csv", params={"st": "x"}).status_code == 401
+
+
+def test_lockout_after_repeated_wrong_passwords(env):
+    from fastapi.testclient import TestClient
+    c = TestClient(env.client.app)
+    signup(c, "lock@x.io")
+    for _ in range(5):
+        assert c.post("/api/auth/login", json={"email": "lock@x.io", "password": "wrong-pass-1"}).status_code == 401
+    r = c.post("/api/auth/login", json={"email": "lock@x.io", "password": PASSWORD})
+    assert r.status_code == 429 and _err(r) == "too_many_attempts" and int(r.headers["Retry-After"]) > 0
+
+
+def test_older_account_without_password_sets_one(env):
+    from fastapi.testclient import TestClient
+    env.storage.upsert_user("old@x.io", "Old")       # made before passwords existed
+    c = TestClient(env.client.app)
+    r = c.post("/api/auth/login", json={"email": "old@x.io", "password": PASSWORD})
+    assert r.status_code == 409 and _err(r) == "password_not_set"
+    assert signup(c, "old@x.io").status_code == 201
+    assert c.post("/api/auth/login", json={"email": "old@x.io", "password": PASSWORD}).status_code == 200

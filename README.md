@@ -153,10 +153,16 @@ All secrets live in `.env`, which is git-ignored. `.env.example` lists every nam
 | `REVIEW_MODEL` | The vision model that runs the AI check |
 | `DATABASE_URL` | PostgreSQL connection string (required) |
 | `R2_ACCOUNT_ID`, `R2_ACCESS_KEY_ID`, `R2_SECRET_ACCESS_KEY`, `R2_BUCKET` | Cloudflare R2 bucket for every file (required) |
-| `SESSION_SECRET` | Signs the sign-in cookie (required) |
-| `API_TOKEN` | Optional team access code, asked for at sign-in |
+| `SESSION_SECRET` | Signs sign-in sessions (required). Changing it signs everyone out. |
+| `API_TOKEN` | Optional team access code, asked for when creating an account |
 
-**Accounts:** everyone signs in with their **email**, which is their user id. Each project belongs to the person who created it and is invisible to everyone else.
+**Accounts:**
+- **First time:** *Create account* with email, password and the password again. The email is the user id.
+- **After that:** *Sign in* with email and password.
+- **Passwords** are never stored: only an Argon2id hash (one-way, salted). After 5 wrong tries an email is locked for 15 minutes.
+- **Every API call** needs a signed-in user (`Authorization: Bearer <token>`, or the session cookie). Image and download links carry a short-lived read-only token that only opens files.
+- **Older accounts** made before passwords are asked to create one on their next sign-in; their projects stay theirs.
+- Each project belongs to the person who created it and is invisible to everyone else.
 
 **Where data lives:** PostgreSQL holds the `users`, `projects` and `assets` tables, the project data and the job queue. Every file (the input PDF, every picture and its versions, boards, finals, export zips) is stored in a private Cloudflare R2 bucket and listed in the `assets` table with its kind, version, size and checksum.
 

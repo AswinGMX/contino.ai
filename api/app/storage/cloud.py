@@ -28,6 +28,9 @@ CREATE TABLE IF NOT EXISTS users (
     created_at     TIMESTAMPTZ NOT NULL DEFAULT now(),
     last_login_at  TIMESTAMPTZ NOT NULL DEFAULT now()
 );
+-- Argon2id hash only; never the password. NULL = account made before passwords existed.
+ALTER TABLE users ADD COLUMN IF NOT EXISTS password_hash TEXT;
+ALTER TABLE users ADD COLUMN IF NOT EXISTS password_set_at TIMESTAMPTZ;
 
 CREATE TABLE IF NOT EXISTS projects (
     id           TEXT PRIMARY KEY,
@@ -193,6 +196,29 @@ class CloudStorage(Storage):
         with self.pool.connection() as conn:
             row = conn.execute("SELECT email, name FROM users WHERE email=%s", (email,)).fetchone()
             return {"email": row[0], "name": row[1]} if row else None
+
+    def get_credentials(self, email):
+        with self.pool.connection() as conn:
+            row = conn.execute("SELECT email, name, password_hash FROM users WHERE email=%s", (email,)).fetchone()
+            return {"email": row[0], "name": row[1], "password_hash": row[2]} if row else None
+
+    def create_account(self, email, name, password_hash):
+        with self.pool.connection() as conn, conn.transaction():
+            # One statement = race-free: two sign-ups for the same email cannot both win.
+            row = conn.execute(
+                """INSERT INTO users (email, name, password_hash, password_set_at) VALUES (%s, %s, %s, now())
+                   ON CONFLICT (email) DO UPDATE
+                     SET password_hash = EXCLUDED.password_hash, password_set_at = now(), last_login_at = now(),
+                         name = CASE WHEN EXCLUDED.name <> '' THEN EXCLUDED.name ELSE users.name END
+                     WHERE users.password_hash IS NULL
+                   RETURNING email, name""",
+                (email, name, password_hash),
+            ).fetchone()
+            return {"email": row[0], "name": row[1]} if row else None
+
+    def set_password_hash(self, email, password_hash):
+        with self.pool.connection() as conn:
+            conn.execute("UPDATE users SET password_hash=%s WHERE email=%s", (password_hash, email))
 
     def register_project(self, project_id, owner_email, title):
         with self.pool.connection() as conn, conn.transaction():

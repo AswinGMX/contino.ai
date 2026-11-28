@@ -28,7 +28,22 @@ from .services import auth
 from .services.context import get_ctx
 
 logger = logging.getLogger("app")
-PUBLIC_PATHS = ("/api/healthz", "/api/readyz", "/api/auth/", "/api/config")
+# Only these API paths work without a session. Everything else needs a valid token.
+# (/api/auth/me and /api/auth/logout are listed so they can answer "signed out" themselves.)
+PUBLIC_PATHS = ("/api/healthz", "/api/readyz", "/api/config", "/api/auth/signup", "/api/auth/login",
+                "/api/auth/logout", "/api/auth/me")
+
+
+def _authenticate(request: Request, settings) -> str | None:
+    """Who is calling: Authorization: Bearer <session>, else the session cookie, else a media
+    token (?st=) — the last one only for GETs of read-only file paths (images, CSV, zip)."""
+    email = auth.verify(settings, auth.bearer(request.headers.get("authorization")) or request.cookies.get(auth.COOKIE))
+    if email:
+        return email
+    st = request.query_params.get("st")
+    if st and request.method in ("GET", "HEAD") and auth.is_media_path(request.url.path):
+        return auth.verify_media(settings, st)
+    return None
 
 
 def _startup_checks() -> None:
@@ -79,11 +94,11 @@ def create_app() -> FastAPI:
         token = correlation_id.set(rid)
         t0 = time.monotonic()
         try:
-            request.state.user_email = auth.verify(settings, request.cookies.get(auth.COOKIE))
+            request.state.user_email = _authenticate(request, settings)
             if request.url.path.startswith("/api/") and not request.url.path.startswith(PUBLIC_PATHS) \
                     and request.method != "OPTIONS" and not request.state.user_email:
-                return JSONResponse(status_code=401, content={
-                    "error": {"code": "signed_out", "message": "Sign in with your email."}})
+                return JSONResponse(status_code=401, headers={"WWW-Authenticate": "Bearer"}, content={
+                    "error": {"code": "signed_out", "message": "Please sign in."}})
             response = await call_next(request)
             response.headers["x-request-id"] = rid
             if "/images/" not in request.url.path:  # image hits are high-volume and cacheable

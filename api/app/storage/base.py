@@ -58,7 +58,21 @@ class Storage(ABC):
         """Create the user (email is the primary key) or refresh last login. Returns the user."""
 
     @abstractmethod
-    def get_user(self, email: str) -> dict[str, Any] | None: ...
+    def get_user(self, email: str) -> dict[str, Any] | None:
+        """Public profile only (email, name). Never includes the password hash."""
+
+    @abstractmethod
+    def get_credentials(self, email: str) -> dict[str, Any] | None:
+        """{email, name, password_hash (None for accounts made before passwords)} or None. Auth use only."""
+
+    @abstractmethod
+    def create_account(self, email: str, name: str, password_hash: str) -> dict[str, Any] | None:
+        """Atomically create the user with a password, or set the first password of an older
+        password-less account. Returns the user, or None when the email already has a password."""
+
+    @abstractmethod
+    def set_password_hash(self, email: str, password_hash: str) -> None:
+        """Replace the stored hash (used to upgrade hashing parameters on sign-in)."""
 
     @abstractmethod
     def register_project(self, project_id: str, owner_email: str, title: str) -> None:
