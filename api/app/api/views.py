@@ -152,6 +152,7 @@ def storyboard_view(ctx: Ctx, repo: Repo) -> dict:
                              "review": _review(reviews[f"{sh.id}:v{v.n}"])}
                             for v in (p.versions if p else []) if f"{sh.id}:v{v.n}" in reviews],
                 "override": bool(b and sh.id in b.overrides),
+                "agent": p.agent.model_dump(mode="json") if p and p.agent else None,
             })
         live_status = board_status(plan, sc.id, panels, reviews, b)
         scenes.append({
@@ -167,6 +168,7 @@ def storyboard_view(ctx: Ctx, repo: Repo) -> dict:
     return {"scenes": scenes, "criteria_weights": ctx.cfg.review.weights,
             "typical_fix_cost_usd": typical_cost(repo, ("panel", "panel_fix")),
             "pass_overall": ctx.cfg.review.pass_overall, "pass_min": ctx.cfg.review.pass_min,
+            "agents": ctx.cfg.agents.model_dump(),
             "draft_quality": ctx.cfg.image.draft_quality, "final_quality": ctx.cfg.image.final_quality}
 
 

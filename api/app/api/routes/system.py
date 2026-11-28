@@ -34,6 +34,7 @@ def public_config(ctx: Ctx = Depends(get_ctx)):
         "models": ctx.cfg.models.model_dump(),
         "image": {"draft_quality": ctx.cfg.image.draft_quality, "final_quality": ctx.cfg.image.final_quality},
         "review": ctx.cfg.review.model_dump(),
+        "agents": ctx.cfg.agents.model_dump(),
     }
 
 

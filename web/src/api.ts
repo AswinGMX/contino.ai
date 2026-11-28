@@ -127,12 +127,24 @@ export interface Version {
   url: string; captioned_url?: string; created_at: number;
 }
 export interface Issue { problem: string; fix: string; severity: "major" | "minor"; category?: string }
+export interface AgentStep {
+  at: number; agent: "image" | "review" | "system"; text: string;
+  version: number | null; score: number | null; cost_usd: number;
+}
+/** Image Agent + Review Agent loop on one picture. */
+export interface AgentRun {
+  state: "running" | "passed" | "stopped" | "cancelled";
+  round: number; max_rounds: number; pass_score: number;
+  cost_usd: number; cost_cap_usd: number;
+  best_version: number | null; best_score: number | null;
+  stop_reason: string; started_at: number; finished_at: number | null; log: AgentStep[];
+}
 export interface ImageCheck { version: number; score: number; issues: Issue[]; suggested_fix: string; notes: string; error: string }
 export interface LibraryItem {
   id: string; kind: "character" | "reaction" | "location"; subject_id: string; name: string; emotion: string;
   status: Status; comment: string; error: string; versions: Version[]; approved_version: number | null;
   current_url: string | null; approved_url: string | null;
-  check: ImageCheck | null; checking: boolean;
+  check: ImageCheck | null; checking: boolean; agent: AgentRun | null;
 }
 export interface LibraryView {
   plan_approved: boolean;
@@ -146,6 +158,7 @@ export interface Review {
 export interface PanelRow {
   shot: Shot; status: Status; error: string; stale_reason: string; version: number | null;
   url: string | null; captioned_url: string | null; versions: Version[]; review: Review | null; override: boolean;
+  agent: AgentRun | null;
   history: { version: number; overall: number; verdict: "pass" | "fail"; url: string | null; comment: string; review: Review }[];
 }
 export interface SceneBoard {
@@ -237,6 +250,7 @@ export const api = {
   library: (pid: string) => request<LibraryView>(`${P(pid)}/library`),
   generateItem: (pid: string, id: string, comment = "", quality?: Quality, fresh = false) =>
     post(`${P(pid)}/library/${enc(id)}/generate`, { comment, quality, fresh }),
+  stopItemAgent: (pid: string, id: string) => post(`${P(pid)}/library/${enc(id)}/agent/stop`),
   uploadItem: (pid: string, id: string, file: File) => {
     const fd = new FormData();
     fd.append("file", file);
@@ -244,7 +258,8 @@ export const api = {
   },
   checkItem: (pid: string, id: string) => post(`${P(pid)}/library/${enc(id)}/check`),
   approveItem: (pid: string, id: string) => post(`${P(pid)}/library/${enc(id)}/approve`),
-  rejectItem: (pid: string, id: string, comment: string) => post(`${P(pid)}/library/${enc(id)}/reject`, { comment }),
+  rejectItem: (pid: string, id: string, comment: string) =>
+    post(`${P(pid)}/library/${enc(id)}/reject`, { comment }),
 
   generateReactionSheet: (pid: string, cid: string, comment = "") =>
     post<{ queued: string[] }>(`${P(pid)}/characters/${enc(cid)}/reactions/generate`, { comment }),
@@ -254,6 +269,7 @@ export const api = {
   storyboard: (pid: string) => request<StoryboardView>(`${P(pid)}/storyboard`),
   generateScene: (pid: string, sid: string, quality?: Quality) =>
     post<{ queued: string[] }>(`${P(pid)}/scenes/${enc(sid)}/generate`, { quality }),
+  stopPanelAgent: (pid: string, shot: string) => post(`${P(pid)}/panels/${enc(shot)}/agent/stop`),
   fixPanel: (pid: string, shot: string, comment: string, quality?: Quality) =>
     post(`${P(pid)}/panels/${enc(shot)}/fix`, { comment, quality }),
   improvePanel: (pid: string, shot: string) =>

@@ -34,7 +34,7 @@ export default function FinalsPage({ pid }: { pid: string }) {
   if (q.isLoading || !q.data) return <Loading />;
   const d = q.data;
   const qual = quality ?? d.final_quality;
-  const refresh = () => ["finals", "overview"].forEach((k) => qc.invalidateQueries({ queryKey: [k, pid] }));
+  const refresh = () => Promise.all(["finals", "overview"].map((k) => qc.invalidateQueries({ queryKey: [k, pid] })));
   const all = d.scenes.flatMap((sc) => sc.shots.map((f) => ({ sc, f })));
   const readyN = all.filter((x) => isReady(x.f)).length;
   const make = all.filter((x) => x.sc.board_approved && ["pending", "stale", "failed"].includes(x.f.status));
@@ -58,7 +58,7 @@ export default function FinalsPage({ pid }: { pid: string }) {
       for (const f of sc.shots.filter((f) => f.status === "failed")) { await api.retryFinal(pid, f.shot.id); n++; }
     }
     toast.info(`Making ${n} image${n === 1 ? "" : "s"}`);
-    refresh();
+    await refresh();
   };
 
   let bar;
@@ -143,7 +143,7 @@ export default function FinalsPage({ pid }: { pid: string }) {
   );
 }
 
-function FinalCard({ pid, sc, f, n, qual, onChange }: { pid: string; sc: Scene; f: FinalRow; n: number; qual: Quality; onChange: () => void }) {
+function FinalCard({ pid, sc, f, n, qual, onChange }: { pid: string; sc: Scene; f: FinalRow; n: number; qual: Quality; onChange: () => Promise<unknown> }) {
   const toast = useToast();
   return (
     <article className="card place-card" style={{ boxShadow: "none" }}>
@@ -157,23 +157,23 @@ function FinalCard({ pid, sc, f, n, qual, onChange }: { pid: string; sc: Scene; 
         <div className="hstack" style={{ gap: 6, marginTop: "auto" }}>
           {f.status === "needs_approval" && (
             <>
-              <ActionButton kind="success" size="sm" icon="check" onClick={async () => { await api.approveFinal(pid, f.shot.id); toast.ok(`Shot ${n} approved`); onChange(); }}>Approve</ActionButton>
+              <ActionButton kind="success" size="sm" icon="check" onClick={async () => { await api.approveFinal(pid, f.shot.id); toast.ok(`Shot ${n} approved`); await onChange(); }}>Approve</ActionButton>
               <CommentAction icon="refresh" label="Change" submitLabel="Redo" placeholder="What should change?"
-                onSubmit={async (c) => { await api.rejectFinal(pid, f.shot.id, c); onChange(); }} />
+                onSubmit={async (c) => { await api.rejectFinal(pid, f.shot.id, c); await onChange(); }} />
             </>
           )}
           {(f.status === "stale" || f.status === "pending") && f.panel_url && (
             <ActionButton kind="soft" size="sm" icon={f.status === "stale" ? "refresh" : "sparkles"}
-              onClick={async () => { await api.renderFinals(pid, sc.id, qual, [f.shot.id]); onChange(); }}>{f.status === "stale" ? "Update" : "Make this one"}</ActionButton>
+              onClick={async () => { await api.renderFinals(pid, sc.id, qual, [f.shot.id]); await onChange(); }}>{f.status === "stale" ? "Update" : "Make this one"}</ActionButton>
           )}
           {f.status === "failed" && (
-            <ActionButton kind="soft" size="sm" icon="refresh" onClick={async () => { await api.retryFinal(pid, f.shot.id); onChange(); }}>Try again</ActionButton>
+            <ActionButton kind="soft" size="sm" icon="refresh" onClick={async () => { await api.retryFinal(pid, f.shot.id); await onChange(); }}>Try again</ActionButton>
           )}
           {f.status === "approved" && (
             <>
               {f.url && <a className="btn btn-sm" href={f.url} download={`${f.shot.id}.png`}><Icon name="download" size={14} />Download</a>}
               <CommentAction kind="text" label="Change" submitLabel="Redo" placeholder="What should change?"
-                onSubmit={async (c) => { await api.rejectFinal(pid, f.shot.id, c); onChange(); }} />
+                onSubmit={async (c) => { await api.rejectFinal(pid, f.shot.id, c); await onChange(); }} />
             </>
           )}
         </div>

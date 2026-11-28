@@ -11,7 +11,7 @@ from pydantic import BaseModel, Field
 from ...domain.models import Plan
 from ...jobs.queue import run_next
 from ...services import export as export_svc
-from ...services import finals, library, planner, storyboard, usage
+from ...services import agents, finals, library, planner, storyboard, usage
 from ...services.context import Ctx, get_ctx
 from ...services.gates import GateError
 from ...services.repo import NotFound, Repo
@@ -58,10 +58,12 @@ class CommentIn(BaseModel):
     comment: str = Field(default="", max_length=1000)
     quality: Quality | None = None
     fresh: bool = False   # start over instead of editing the previous picture
+    agent: bool | None = None   # Image Agent + Review Agent loop (None = config default)
 
 
 class QualityIn(BaseModel):
     quality: Quality | None = None
+    agent: bool | None = None   # Image Agent + Review Agent loop (None = config default)
 
 
 class ApproveBoardIn(BaseModel):
@@ -155,7 +157,7 @@ def approve_reactions(character_id: str, repo: Repo = Depends(repo_dep)):
 
 @router.post("/{project_id}/library/{item_id}/generate", status_code=202)
 def generate_item(item_id: str, body: CommentIn, repo: Repo = Depends(repo_dep), ctx: Ctx = Depends(ctx_dep)):
-    library.request_generate(ctx, repo, item_id, body.comment, body.quality, fresh=body.fresh)
+    library.request_generate(ctx, repo, item_id, body.comment, body.quality, fresh=body.fresh, agent=body.agent)
     return {"queued": True}
 
 
@@ -181,8 +183,16 @@ def approve_item(item_id: str, repo: Repo = Depends(repo_dep)):
 
 @router.post("/{project_id}/library/{item_id}/reject", status_code=202)
 def reject_item(item_id: str, body: CommentIn, repo: Repo = Depends(repo_dep), ctx: Ctx = Depends(ctx_dep)):
-    library.reject(ctx, repo, item_id, body.comment, body.quality)
+    library.reject(ctx, repo, item_id, body.comment, body.quality, agent=body.agent)
     return {"queued": True}
+
+
+@router.post("/{project_id}/library/{item_id}/agent/stop")
+def stop_item_agent(item_id: str, repo: Repo = Depends(repo_dep)):
+    """Stop the agents on this picture. A step already running finishes; nothing new starts."""
+    repo.item(item_id)
+    agents.cancel_item(repo, item_id, "Stopped by you.")
+    return {"ok": True}
 
 
 # ------------------------------------------------------------------ storyboard
@@ -194,7 +204,16 @@ def get_storyboard(repo: Repo = Depends(repo_dep), ctx: Ctx = Depends(ctx_dep)):
 
 @router.post("/{project_id}/scenes/{scene_id}/generate", status_code=202)
 def generate_scene(scene_id: str, body: QualityIn, repo: Repo = Depends(repo_dep), ctx: Ctx = Depends(ctx_dep)):
-    return {"queued": storyboard.generate_scene(ctx, repo, scene_id, body.quality)}
+    return {"queued": storyboard.generate_scene(ctx, repo, scene_id, body.quality, agent=body.agent)}
+
+
+@router.post("/{project_id}/panels/{shot_id}/agent/stop")
+def stop_panel_agent(shot_id: str, repo: Repo = Depends(repo_dep)):
+    """Stop the agents on this shot. A step already running finishes; nothing new starts."""
+    if repo.panel(shot_id) is None:
+        raise NotFound(f"No panel for {shot_id}.")
+    agents.cancel_panel(repo, shot_id, "Stopped by you.")
+    return {"ok": True}
 
 
 @router.post("/{project_id}/panels/{shot_id}/fix", status_code=202)

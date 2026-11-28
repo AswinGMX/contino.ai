@@ -552,3 +552,102 @@ def test_older_account_without_password_sets_one(env):
     assert r.status_code == 409 and _err(r) == "password_not_set"
     assert signup(c, "old@x.io").status_code == 201
     assert c.post("/api/auth/login", json={"email": "old@x.io", "password": PASSWORD}).status_code == 200
+
+
+# ------------------------------------------------------------------ Image Agent + Review Agent
+
+BAD = {"character": 5, "quality": 6, "background": 8, "emotion": 8, "continuity": 8, "framing": 8}
+GOOD = {"character": 9, "quality": 9, "background": 8, "emotion": 8, "continuity": 8, "framing": 9}
+HANDS = [{"problem": "left hand has six fingers", "fix": "draw five fingers on the left hand",
+          "severity": "major", "category": "anatomy"}]
+
+
+def _panel(c, pid, shot):
+    sb = c.get(f"/api/projects/{pid}/storyboard").json()
+    return next(p for sc in sb["scenes"] for p in sc["panels"] if p["shot"]["id"] == shot)
+
+
+def _ready_for_storyboard(env):
+    c = env.client
+    pid = setup_project(env)
+    c.post(f"/api/projects/{pid}/plan/approve")
+    approve_library(env, pid)
+    return c, pid
+
+
+def test_agents_fix_until_the_shot_passes(env):
+    c, pid = _ready_for_storyboard(env)
+    env.fake.review_scores["S01_SH02"] = [BAD, GOOD]
+    env.fake.review_issues["S01_SH02"] = [HANDS, []]
+    assert c.post(f"/api/projects/{pid}/scenes/S01/generate", json={"agent": True}).status_code == 202
+    env.drain()
+    p = _panel(c, pid, "S01_SH02")
+    a = p["agent"]
+    assert a["state"] == "passed" and a["round"] == 2, a
+    assert p["version"] == 2 and p["review"]["verdict"] == "pass" and p["status"] == "needs_approval"  # a person approves
+    assert [s["agent"] for s in a["log"]][:3] == ["image", "review", "image"]
+    assert any("six fingers" in s["text"] for s in a["log"])
+    # The fix prompt carried the Review Agent's problem list.
+    fix_prompts = [kw["prompt"] for k, kw in env.fake.calls if k == "edit" and "five fingers" in kw.get("prompt", "")]
+    assert fix_prompts
+    assert a["cost_usd"] > 0
+    assert _panel(c, pid, "S01_SH01")["agent"]["state"] == "passed" and _panel(c, pid, "S01_SH01")["agent"]["round"] == 1
+
+
+def test_agents_stop_at_max_rounds_and_keep_the_best(env):
+    c, pid = _ready_for_storyboard(env)
+    worse = {**BAD, "character": 4}
+    better = {**BAD, "character": 7, "quality": 6}        # still failing (quality < 7)
+    env.fake.review_scores["S01_SH02"] = [BAD, better, worse]
+    env.fake.review_issues["S01_SH02"] = HANDS
+    env.ctx.cfg.agents.min_gain = 0                        # let it use every round
+    c.post(f"/api/projects/{pid}/scenes/S01/generate", json={"agent": True})
+    env.drain()
+    p = _panel(c, pid, "S01_SH02")
+    a = p["agent"]
+    assert a["state"] == "stopped" and a["round"] == 3 and "rounds" in a["stop_reason"]
+    assert a["best_version"] == 2
+    # The best version (v2) became current again as a free copy: no 4th image call.
+    assert p["version"] == 4 and p["versions"][-1]["url"] == p["versions"][1]["url"]
+
+
+def test_agents_respect_the_cost_cap(env):
+    c, pid = _ready_for_storyboard(env)
+    env.fake.review_scores["S01_SH02"] = BAD
+    env.fake.review_issues["S01_SH02"] = HANDS
+    env.ctx.cfg.agents.cost_cap_usd = 0.0001
+    c.post(f"/api/projects/{pid}/scenes/S01/generate", json={"agent": True})
+    env.drain()
+    a = _panel(c, pid, "S01_SH02")["agent"]
+    assert a["state"] == "stopped" and "cost cap" in a["stop_reason"] and a["round"] == 1
+
+
+def test_agents_off_and_manual_takeover(env):
+    c, pid = _ready_for_storyboard(env)
+    env.fake.review_scores["S01_SH02"] = BAD
+    env.fake.review_issues["S01_SH02"] = HANDS
+    c.post(f"/api/projects/{pid}/scenes/S01/generate", json={"agent": False})
+    env.drain()
+    p = _panel(c, pid, "S01_SH02")
+    assert p["agent"] is None and p["version"] == 1          # no automatic fix
+
+    # Stop endpoint + a person's own fix cancels a running loop.
+    c.post(f"/api/projects/{pid}/panels/S01_SH02/fix", json={"comment": "make Theo smile"})
+    env.drain()
+    assert c.post(f"/api/projects/{pid}/panels/S01_SH02/agent/stop").status_code == 200
+
+
+def test_library_agents_redraw_until_the_check_passes(env):
+    c = env.client
+    pid = setup_project(env)
+    c.post(f"/api/projects/{pid}/plan/approve")
+    env.fake.check_scores = [55, 90]
+    assert c.post(f"/api/projects/{pid}/library/char:theo/generate", json={"agent": True}).status_code == 202
+    env.drain()
+    lib = c.get(f"/api/projects/{pid}/library").json()
+    theo = next(g["base"] for g in lib["characters"] if g["character"]["id"] == "theo")
+    a = theo["agent"]
+    assert a["state"] == "passed" and a["round"] == 2 and theo["check"]["score"] == 90
+    assert theo["status"] == "needs_approval"                # never auto-approved
+    # Approving by hand works as before.
+    assert c.post(f"/api/projects/{pid}/library/char:theo/approve").status_code == 200

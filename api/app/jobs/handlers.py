@@ -22,7 +22,8 @@ def parse_plan(job: Job) -> None:
 def library_generate(job: Job) -> None:
     ctx, repo = _repo(job)
     p = job.payload
-    library.run_generate(ctx, repo, p["item_id"], p.get("comment", ""), p["quality"], job.id, p.get("fresh", False))
+    library.run_generate(ctx, repo, p["item_id"], p.get("comment", ""), p["quality"], job.id, p.get("fresh", False),
+                         p.get("base_version"))
 
 
 @handler("panel_generate", on_fail=lambda j, e: storyboard.panel_failed(_repo(j)[1], j.payload["shot_id"], e))

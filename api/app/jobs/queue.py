@@ -91,7 +91,9 @@ class Worker:
 
 def execute(storage: Storage, job: Job) -> None:
     """Run one claimed job to completion and record the outcome (never raises)."""
+    from ..services.llm import start_cost_meter, stop_cost_meter
     token = correlation_id.set(job.id)
+    meter = start_cost_meter()
     t0 = time.monotonic()
     try:
         fn = _HANDLERS.get(job.type)
@@ -113,6 +115,7 @@ def execute(storage: Storage, job: Job) -> None:
                 logger.exception("fail hook crashed")
         storage.finish_job(job.id, "failed", msg)
     finally:
+        stop_cost_meter(meter)
         correlation_id.reset(token)
 
 
