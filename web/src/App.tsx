@@ -165,65 +165,138 @@ function ProjectShell() {
   );
 }
 
+type AuthMode = "signin" | "signup";
+
 function Login() {
   const cfg = useQuery({ queryKey: ["config"], queryFn: api.config, retry: false });
+  const [mode, setMode] = useState<AuthMode>("signin");
   const [email, setEmail] = useState("");
+  const [password, setPassword] = useState("");
+  const [confirm, setConfirm] = useState("");
   const [name, setName] = useState("");
   const [code, setCode] = useState("");
+  const [show, setShow] = useState(false);
   const [busy, setBusy] = useState(false);
   const [err, setErr] = useState("");
+  const [note, setNote] = useState("");
   const qc = useQueryClient();
   const needCode = !!cfg.data?.access_code_required;
+  const signup = mode === "signup";
+  const mismatch = signup && confirm.length > 0 && confirm !== password;
+  const rules = [
+    { ok: password.length >= 8, text: "8+ characters" },
+    { ok: /[A-Za-z]/.test(password), text: "a letter" },
+    { ok: /\d/.test(password), text: "a number" },
+  ];
+  const canSubmit = !!email && !!password && (!signup || (rules.every((r) => r.ok) && confirm === password));
+
+  const switchTo = (m: AuthMode, message = "") => { setMode(m); setErr(""); setNote(message); setConfirm(""); };
+
   const submit = async (e: React.FormEvent) => {
     e.preventDefault();
-    setBusy(true); setErr("");
+    if (!canSubmit) return;
+    setBusy(true); setErr(""); setNote("");
     try {
-      const res = await api.login(email, name, code);
+      const res = signup ? await api.signup(email, password, confirm, name, code) : await api.login(email, password);
       // Drop anything cached from a previous account, then mark this user as signed in.
       qc.removeQueries({ predicate: (q) => q.queryKey[0] !== "me" });
-      qc.setQueryData(["me"], { user: res.user });
-    } catch (x) { setErr(x instanceof Error ? x.message : String(x)); } finally { setBusy(false); }
+      qc.setQueryData(["me"], { user: res.user, media_token: res.media_token });
+    } catch (x) {
+      if (x instanceof ApiError && x.code === "password_not_set") {
+        switchTo("signup", "This account was made before passwords. Create a password to keep your projects.");
+      } else if (x instanceof ApiError && x.code === "account_exists") {
+        switchTo("signin", x.message);
+      } else {
+        setErr(x instanceof Error ? x.message : String(x));
+      }
+    } finally { setBusy(false); }
   };
+
+  const eye = (
+    <button type="button" className="lf-eye" onClick={() => setShow((v) => !v)}
+      aria-label={show ? "Hide password" : "Show password"} title={show ? "Hide password" : "Show password"}>
+      <Icon name={show ? "eyeOff" : "eye"} size={17} />
+    </button>
+  );
+
   return (
     <div className="login">
-      <form className="login-card" onSubmit={submit} noValidate={false}>
+      <form className="login-card" onSubmit={submit}>
         <Logo size={44} tagline />
-        <div className="login-head">
-          <h1>Sign in</h1>
-          <p>Your email is your account. Your projects are private to you.</p>
+        <div className="login-tabs" role="tablist" aria-label="Account">
+          <button type="button" role="tab" aria-selected={!signup} className={!signup ? "on" : ""} onClick={() => switchTo("signin")}>Sign in</button>
+          <button type="button" role="tab" aria-selected={signup} className={signup ? "on" : ""} onClick={() => switchTo("signup")}>Create account</button>
         </div>
+        <div className="login-head">
+          <h1>{signup ? "Create your account" : "Welcome back"}</h1>
+          <p>{signup ? "Your email is your account. Your projects stay private to you." : "Sign in with your email and password."}</p>
+        </div>
+        {note && <div className="login-note"><Icon name="lightbulb" size={15} />{note}</div>}
         <div className="login-fields">
           <label className="lf">
             <span className="lf-label">Email</span>
             <span className="lf-box">
               <Icon name="mail" size={17} />
-              <input type="email" required autoFocus autoComplete="email" inputMode="email" value={email}
+              <input type="email" required autoFocus autoComplete={signup ? "email" : "username"} inputMode="email" value={email}
                 onChange={(e) => setEmail(e.target.value)} placeholder="you@company.com" />
             </span>
           </label>
+          {signup && (
+            <label className="lf">
+              <span className="lf-label">Your name <em>Optional</em></span>
+              <span className="lf-box">
+                <Icon name="user" size={17} />
+                <input autoComplete="name" value={name} onChange={(e) => setName(e.target.value)} placeholder="How teammates see you" maxLength={80} />
+              </span>
+            </label>
+          )}
           <label className="lf">
-            <span className="lf-label">Your name <em>Optional</em></span>
+            <span className="lf-label">Password</span>
             <span className="lf-box">
-              <Icon name="user" size={17} />
-              <input autoComplete="name" value={name} onChange={(e) => setName(e.target.value)} placeholder="How teammates see you" />
+              <Icon name="lock" size={17} />
+              <input type={show ? "text" : "password"} required autoComplete={signup ? "new-password" : "current-password"}
+                value={password} onChange={(e) => setPassword(e.target.value)} placeholder={signup ? "Create a password" : "Your password"} maxLength={128} />
+              {eye}
             </span>
+            {signup && password.length > 0 && (
+              <span className="lf-rules">
+                {rules.map((r) => <span key={r.text} className={r.ok ? "ok" : ""}><Icon name={r.ok ? "check" : "x"} size={12} />{r.text}</span>)}
+              </span>
+            )}
           </label>
-          {needCode && (
+          {signup && (
+            <label className="lf">
+              <span className="lf-label">Confirm password</span>
+              <span className={`lf-box${mismatch ? " bad" : ""}`}>
+                <Icon name="lock" size={17} />
+                <input type={show ? "text" : "password"} required autoComplete="new-password" value={confirm}
+                  onChange={(e) => setConfirm(e.target.value)} placeholder="Type it again" maxLength={128} />
+                {confirm.length > 0 && !mismatch && <span className="lf-ok"><Icon name="check" size={16} /></span>}
+              </span>
+              {mismatch && <span className="lf-hint bad">Passwords don't match.</span>}
+            </label>
+          )}
+          {signup && needCode && (
             <label className="lf">
               <span className="lf-label">Team access code</span>
               <span className="lf-box">
                 <Icon name="lock" size={17} />
-                <input type="password" required autoComplete="current-password" value={code}
+                <input type="password" required autoComplete="off" value={code}
                   onChange={(e) => setCode(e.target.value)} placeholder="Ask your team lead" />
               </span>
             </label>
           )}
         </div>
-        {err && <div className="login-err"><Icon name="alert" size={15} />{err}</div>}
-        <button className="btn btn-primary login-btn" type="submit" disabled={busy || !email}>
-          {busy ? <span className="spinner" /> : null}{busy ? "Signing in…" : "Continue"}
+        {err && <div className="login-err" role="alert"><Icon name="alert" size={15} />{err}</div>}
+        <button className="btn btn-primary login-btn" type="submit" disabled={busy || !canSubmit}>
+          {busy && <span className="spinner" />}
+          {busy ? (signup ? "Creating account…" : "Signing in…") : (signup ? "Create account" : "Sign in")}
           {!busy && <Icon name="arrowRight" size={16} />}
         </button>
+        <p className="login-switch">
+          {signup ? "Already have an account? " : "New to contino.ai? "}
+          <button type="button" onClick={() => switchTo(signup ? "signin" : "signup")}>{signup ? "Sign in" : "Create an account"}</button>
+        </p>
       </form>
     </div>
   );

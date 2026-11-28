@@ -285,6 +285,24 @@ textarea.code { font-family: ui-monospace, Menlo, monospace; font-size: 12px; }
 .lf-box input::placeholder { color: var(--faint); opacity: .8; }
 .lf-box input:-webkit-autofill { -webkit-box-shadow: 0 0 0 40px transparent inset; transition: background-color 9999s; }
 .login-err { display: flex; align-items: center; gap: 8px; padding: 10px 12px; border-radius: 10px; background: var(--err-soft); color: var(--err); font-size: 13px; }
+.login-tabs { display: grid; grid-template-columns: 1fr 1fr; gap: 4px; padding: 4px; background: var(--surface-2); border-radius: 12px; }
+.login-tabs button { height: 36px; border: 0; border-radius: 9px; background: transparent; font: inherit; font-size: 13.5px; font-weight: 600; color: var(--muted); cursor: pointer; transition: background .15s, color .15s; }
+.login-tabs button:hover { color: var(--text); }
+.login-tabs button.on { background: var(--surface); color: var(--text); box-shadow: 0 1px 2px rgba(15, 26, 53, .08), 0 1px 1px rgba(15, 26, 53, .04); }
+.lf-eye { display: flex; align-items: center; justify-content: center; width: 30px; height: 30px; margin-right: -6px; border: 0; border-radius: 8px; background: transparent; color: var(--faint); cursor: pointer; }
+.lf-eye:hover { background: var(--surface-3); color: var(--text); }
+.lf-ok { display: flex; color: var(--ok); }
+.lf-box.bad, .lf-box.bad:focus-within { border-color: var(--err); color: var(--err); box-shadow: 0 0 0 4px color-mix(in srgb, var(--err) 12%, transparent); }
+.lf-hint { font-size: 12px; color: var(--faint); }
+.lf-hint.bad { color: var(--err); }
+.lf-rules { display: flex; flex-wrap: wrap; gap: 6px 12px; font-size: 12px; color: var(--faint); }
+.lf-rules span { display: inline-flex; align-items: center; gap: 4px; }
+.lf-rules span.ok { color: var(--ok-ink); }
+.login-note { display: flex; align-items: flex-start; gap: 8px; padding: 10px 12px; border-radius: 10px; background: var(--info-soft); color: var(--info); font-size: 13px; line-height: 1.45; }
+.login-note svg, .login-err svg { flex: none; margin-top: 2px; }
+.login-switch { margin: -6px 0 0; text-align: center; font-size: 13px; color: var(--muted); }
+.login-switch button { border: 0; background: none; padding: 0; font: inherit; font-weight: 600; color: var(--primary); cursor: pointer; }
+.login-switch button:hover { text-decoration: underline; }
 .login-btn { height: 46px; border-radius: 10px; font-size: 14.5px; justify-content: center; gap: 8px; }
 
 /* ------------------------------------------------------------------ responsive */

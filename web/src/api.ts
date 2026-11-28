@@ -18,10 +18,35 @@ export const API_BASE = ((import.meta.env.VITE_API_URL as string | undefined) ??
 /** Prefix an API path (e.g. "/api/projects/x/images/y.png") with the backend URL. */
 export const apiUrl = (path: string) => (API_BASE && path.startsWith("/api/") ? API_BASE + path : path);
 
+// ------------------------------------------------------------------ session
+// The API is on another domain, and many browsers block its cookie as "third-party". So the session token
+// goes in the Authorization header. <img> and download links cannot send headers: they carry a separate
+// short-lived, read-only media token (?st=) that only opens files.
+const TOKEN_KEY = "contino.session";
+const MEDIA_KEY = "contino.media";
+const store = {
+  get: (k: string) => { try { return localStorage.getItem(k) ?? ""; } catch { return ""; } },
+  set: (k: string, v: string) => { try { if (v) localStorage.setItem(k, v); else localStorage.removeItem(k); } catch { /* private mode */ } },
+};
+let sessionToken = store.get(TOKEN_KEY);
+let mediaToken = store.get(MEDIA_KEY);
+
+export const session = {
+  start(token: string, media: string) { sessionToken = token; mediaToken = media; store.set(TOKEN_KEY, token); store.set(MEDIA_KEY, media); },
+  media(media: string) { if (media && media !== mediaToken) { mediaToken = media; store.set(MEDIA_KEY, media); } },
+  clear() { sessionToken = ""; mediaToken = ""; store.set(TOKEN_KEY, ""); store.set(MEDIA_KEY, ""); },
+};
+
+/** A file link (image, CSV, zip) that works in <img src> and <a href>. */
+export const fileUrl = (path: string) => {
+  const url = apiUrl(path);
+  if (!mediaToken || !path.startsWith("/api/")) return url;
+  return `${url}${url.includes("?") ? "&" : "?"}st=${encodeURIComponent(mediaToken)}`;
+};
+
 /** The API returns image and download links as "/api/..." paths; point them at the backend. */
 function absolutize<T>(value: T): T {
-  if (!API_BASE) return value;
-  if (typeof value === "string") return (value.startsWith("/api/") ? API_BASE + value : value) as T;
+  if (typeof value === "string") return (value.startsWith("/api/") ? fileUrl(value) : value) as T;
   if (Array.isArray(value)) return value.map(absolutize) as T;
   if (value && typeof value === "object") {
     const out: Record<string, unknown> = {};
@@ -34,6 +59,7 @@ function absolutize<T>(value: T): T {
 async function request<T>(path: string, init: RequestInit = {}): Promise<T> {
   const headers = new Headers(init.headers);
   if (init.body && !(init.body instanceof FormData)) headers.set("Content-Type", "application/json");
+  if (sessionToken) headers.set("Authorization", `Bearer ${sessionToken}`);
   const res = await fetch(apiUrl(path), { ...init, headers, credentials: "include" });
   if (!res.ok) {
     let code = "http_error";
@@ -43,6 +69,7 @@ async function request<T>(path: string, init: RequestInit = {}): Promise<T> {
       if (body?.error) ({ code, message } = body.error);
       else if (body?.detail) message = typeof body.detail === "string" ? body.detail : JSON.stringify(body.detail);
     } catch { /* not JSON */ }
+    if (res.status === 401 && code === "signed_out") session.clear();
     throw new ApiError(res.status, code, message);
   }
   if (res.status === 204) return undefined as T;
@@ -157,6 +184,7 @@ export interface UsageView {
   budget: Budget;
 }
 export interface User { email: string; name: string }
+export interface AuthResult { user: User; token: string; media_token: string; claimed_projects: number }
 export interface PublicConfig {
   storage_mode: string; access_code_required: boolean;
   /** No separate worker (serverless): the open tab asks the API to run queued jobs. */
@@ -171,10 +199,25 @@ const P = (pid: string) => `/api/projects/${enc(pid)}`;
 export const api = {
   config: () => request<PublicConfig>("/api/config"),
   budget: () => request<Budget>("/api/budget"),
-  me: () => request<{ user: User }>("/api/auth/me"),
-  login: (email: string, name: string, accessCode: string) =>
-    post<{ user: User; claimed_projects: number }>("/api/auth/login", { email, name, access_code: accessCode }),
-  logout: () => post<{ ok: boolean }>("/api/auth/logout"),
+  me: async () => {
+    const r = await request<{ user: User; media_token: string }>("/api/auth/me");
+    session.media(r.media_token);
+    return r;
+  },
+  login: async (email: string, password: string) => {
+    const r = await post<AuthResult>("/api/auth/login", { email, password });
+    session.start(r.token, r.media_token);
+    return r;
+  },
+  signup: async (email: string, password: string, confirmPassword: string, name: string, accessCode: string) => {
+    const r = await post<AuthResult>("/api/auth/signup",
+      { email, password, confirm_password: confirmPassword, name, access_code: accessCode });
+    session.start(r.token, r.media_token);
+    return r;
+  },
+  logout: async () => {
+    try { await post<{ ok: boolean }>("/api/auth/logout"); } finally { session.clear(); }
+  },
 
   projects: () => request<Overview[]>("/api/projects"),
   createProject: (file: File) => {
@@ -229,9 +272,9 @@ export const api = {
   retryFinal: (pid: string, shot: string) => post(`${P(pid)}/finals/${enc(shot)}/retry`, {}),
 
   usage: (pid: string) => request<UsageView>(`${P(pid)}/usage`),
-  usageCsvUrl: (pid: string) => apiUrl(`${P(pid)}/usage.csv`),
+  usageCsvUrl: (pid: string) => fileUrl(`${P(pid)}/usage.csv`),
   exportOutputs: (pid: string) => post<{ path: string; written: Record<string, number> }>(`${P(pid)}/export`),
-  exportZipUrl: (pid: string) => apiUrl(`${P(pid)}/export.zip`),
+  exportZipUrl: (pid: string) => fileUrl(`${P(pid)}/export.zip`),
 };
 
 export const BUSY: Status[] = ["generating", "in_review"];

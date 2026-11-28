@@ -168,7 +168,36 @@ class LocalStorage(Storage):
         return self.update(GLOBAL, "users", email, fn)
 
     def get_user(self, email):
-        return self.get(GLOBAL, "users", email)
+        u = self.get(GLOBAL, "users", email)
+        return {k: v for k, v in u.items() if k != "password_hash"} if u else None
+
+    def get_credentials(self, email):
+        u = self.get(GLOBAL, "users", email)
+        return {"email": u["email"], "name": u.get("name", ""), "password_hash": u.get("password_hash")} if u else None
+
+    def create_account(self, email, name, password_hash):
+        won = {}
+
+        def fn(cur):
+            if cur and cur.get("password_hash"):
+                return None
+            now = time.time()
+            u = cur or {"email": email, "name": name, "created_at": now}
+            if name:
+                u["name"] = name
+            u.update(password_hash=password_hash, password_set_at=now, last_login_at=now)
+            won["ok"] = True
+            return u
+        u = self.update(GLOBAL, "users", email, fn)
+        return {"email": u["email"], "name": u.get("name", "")} if won else None
+
+    def set_password_hash(self, email, password_hash):
+        def fn(cur):
+            if cur is None:
+                return None
+            cur["password_hash"] = password_hash
+            return cur
+        self.update(GLOBAL, "users", email, fn)
 
     def register_project(self, project_id, owner_email, title):
         def fn(cur):
